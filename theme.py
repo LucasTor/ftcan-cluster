@@ -68,7 +68,7 @@ GAUGE_CENTER = (0.949, 0.957, 0.973, 1.0)  # #f2f4f8 centre digit
 GAUGE_SUB = (0.353, 0.651, 0.918, 0.85)    # SPEED / RPM sub-label (accent)
 GAUGE_UNIT = (0.353, 0.651, 0.918, 0.40)   # km/h / x1000 unit (faint accent)
 
-# fonts (paths are usable directly as Kivy `font_name`)
+# fonts (paths relative to the repo root)
 FONT_MONO = "fonts/ShareTechMono-Regular.ttf"   # labels / units
 FONT_LIGHT = "fonts/Compagnon-Light.otf"        # big numerals (light weight)
 FONT_ICONS = "fonts/materialdesignicons-webfont.ttf"  # tell-tale glyphs (MDI)

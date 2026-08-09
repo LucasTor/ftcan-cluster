@@ -65,6 +65,12 @@ DATAID_DAYNIGHT = 0x0153    # "Day/Night state" (Note 12: 0 = day, 1 = night).
                             # NOT 0x007D — that's the day/night *button* state
                             # and is "Internal use only" (never broadcast);
                             # 0x0153 verified live on the car 2026-07-30.
+# Odometer: the ECU's "Hodômetro" is NOT in the rev-043 spec table, but the
+# real ECU broadcasts undocumented DataIDs 0x01B9-0x01BF (a gap in the table,
+# right after 0x01B3 Fuel Total Consumption) — dump.txt shows 0x01BE = 271
+# there. Prime suspects for total/trip odometer; pin the DataID + scale with
+# tools/odo_hunt.sh against the dash reading, then map it here (owner wants
+# the FT odometer exclusively — no ESP32 accumulator).
 
 GEAR_LABEL = {-2: "P", -1: "R", 0: "N", 1: "1", 2: "2", 3: "3", 4: "4", 5: "5", 6: "6"}
 
@@ -161,25 +167,43 @@ def read_can(interface="socketcan", channel="can0", state=None):
         {"can_id": 0x000000FF, "can_mask": 0x000000FF, "extended": True},
         {"can_id": EGT4_ID, "can_mask": 0x1FFFFFFF, "extended": True},
     ]
-    bus = can.Bus(interface=interface, channel=channel,
-                  receive_own_messages=False, can_filters=filters)
-    seg = {}
-    try:
-        while True:
-            msg = bus.recv(timeout=1.0)
-            if msg is None:
-                continue
-            if not msg.is_extended_id:
-                continue
-            if msg.arbitration_id == EGT4_ID:
-                state.update(_decode_egt4(msg.data))
-                continue
-            _apply(state, _decode(msg.arbitration_id, msg.data, seg),
-                   product_type=msg.arbitration_id >> 19)
-    except KeyboardInterrupt:
-        print("\nStopped.")
-    finally:
-        bus.shutdown()
+    # The adapter can be absent at boot or drop mid-drive (USB flap): never let
+    # this thread die — keep reopening the bus until the device is back.
+    down_logged = False
+    while True:
+        try:
+            bus = can.Bus(interface=interface, channel=channel,
+                          receive_own_messages=False, can_filters=filters)
+        except Exception as e:
+            if not down_logged:
+                print(f"[can] {channel} unavailable ({e}) — retrying every 3s",
+                      flush=True)
+                down_logged = True
+            time.sleep(3.0)
+            continue
+        down_logged = False
+        print(f"[can] listening on {channel}", flush=True)
+        seg = {}
+        try:
+            while True:
+                msg = bus.recv(timeout=1.0)
+                if msg is None:
+                    continue
+                if not msg.is_extended_id:
+                    continue
+                if msg.arbitration_id == EGT4_ID:
+                    state.update(_decode_egt4(msg.data))
+                    continue
+                _apply(state, _decode(msg.arbitration_id, msg.data, seg),
+                       product_type=msg.arbitration_id >> 19)
+        except KeyboardInterrupt:
+            print("\nStopped.")
+            return
+        except Exception as e:
+            print(f"[can] bus error ({e}) — reconnecting", flush=True)
+            time.sleep(1.0)
+        finally:
+            bus.shutdown()
 
 
 # --- Discovery logger: dump unmapped real-time measures (find fan, day/night) ---

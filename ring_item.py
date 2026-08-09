@@ -1,11 +1,10 @@
-"""Comet-trail RPM ring for the dense "detail" layout (QML build).
+"""Comet-trail RPM ring for the dense "detail" layout.
 
-Scene-graph twin of the ring in widgets/big_dial.py: a wide annulus whose
-colour trails the needle — strongest right behind it, fading back toward 0,
-igniting through pale gold and orange to red past the redline. Drawn as ONE
-vertex-coloured triangle strip (QSGGeometryNode), rebuilt when `rpm` changes;
-the needle / hub / numbers / gear live in BigDial.qml on top. Geometry and
-trail colours come from ``dial_spec`` (shared with the Kivy dial).
+A wide annulus whose colour trails the needle — strongest right behind it,
+fading back toward 0, igniting through pale gold and orange to red past the
+redline. Drawn as ONE vertex-coloured triangle strip (QSGGeometryNode),
+rebuilt when `rpm` changes; the needle / hub / numbers / gear live in
+BigDial.qml on top. Geometry and trail colours come from ``dial_spec``.
 
 PySide6 scene-graph gotchas handled here (found the hard way):
   * the AttributeSet must outlive every geometry built from it (module global);
@@ -97,11 +96,11 @@ class RingItem(QQuickItem):
 
         cx = self.width() / 2
         cy = self.height() / 2
-        # Kivy's Line.width is a HALF-width: the original band is extruded
-        # +-RING_W around the centreline (inner 62, outer 318 — verified by
-        # FBO-measuring the Kivy dial, 2026-08-05), overflowing the 600px
-        # widget. The hub covers the inner part; numbers and rim dots sit ON
-        # the band.
+        # RING_W is a HALF-width (Kivy Line.width semantics, which the original
+        # dial was measured under): the band is extruded +-RING_W around the
+        # centreline (inner 62, outer 318 — FBO-measured 2026-08-05),
+        # overflowing the 600px widget. The hub covers the inner part; numbers
+        # and rim dots sit ON the band.
         r_in = RING_R - RING_W
         r_out = RING_R + RING_W
         disp = self._rpm

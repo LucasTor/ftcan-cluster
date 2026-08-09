@@ -1,4 +1,4 @@
-"""QML-build twin of start_cluster.py: reader threads + the Qt Quick cluster."""
+"""Cluster entry point: reader threads + the Qt Quick cluster."""
 import os
 from concurrent.futures import ThreadPoolExecutor
 

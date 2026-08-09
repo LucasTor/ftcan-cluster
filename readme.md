@@ -1,6 +1,6 @@
 # CAN Cluster
 
-*A custom digital gauge cluster for a turbo 1992 VW Gol G1 — Raspberry Pi · FuelTech CAN · Kivy.*
+*A custom digital gauge cluster for a turbo 1992 VW Gol G1 — Raspberry Pi · FuelTech CAN · Qt Quick.*
 
 It reads engine data from a **FuelTech ECU over CAN** (FTCAN 2.0) and dashboard switches over
 **GPIO**, and renders a minimal dark dashboard on a cheap 1920×720 display driven by a
@@ -33,8 +33,8 @@ Running in the car ([full video](docs/cluster-demo.mp4)):
 
 ## Hardware
 
-- **Raspberry Pi 5** running **Armbian** (Debian bookworm), displaying full-screen via Kivy on
-  SDL2 / KMS-DRM (no desktop environment).
+- **Raspberry Pi 5** running **Armbian** (Debian bookworm), displaying full-screen via
+  Qt Quick / QML on eglfs KMS-DRM (no desktop environment).
 - A 10.3" **1920×720** display.
 - A **CANable V2.0 Pro** USB↔CAN adapter (socketcan, `can0`) connecting the Pi to the
   **FuelTech ECU**, which broadcasts FTCAN 2.0.
@@ -58,48 +58,55 @@ dash plastic is reused as the enclosure, so it fits the car's binnacle exactly:
 
 ```
 CAN thread  (can_helper.read_can) ┐
-                                  ├─► SensorState ─► Dashboard.update() @30Hz ─► widgets
+                                  ├─► SensorState ─► SensorBridge.tick() @30Hz ─► QML bindings
 GPIO thread (gpio_helper.read_io) ┘
 ```
 
 `SensorState` (in `model.py`) is a thread-safe `@dataclass` shared between the reader threads and
-the Kivy render loop. The CAN thread calls `state.update({...})` for each decoded frame; the GPIO
-thread updates `state.io`. The dashboard reads the state 30×/s and pushes values into the widgets.
-Because rendering only ever *reads* a snapshot of the state, a slow or silent sensor never stalls
-the UI.
+the render loop. The CAN thread calls `state.update({...})` for each decoded frame; the GPIO
+thread updates `state.io`. A 30 Hz timer mirrors the state into a `SensorBridge` QObject whose
+properties the QML scene binds to — only values that actually changed emit signals, so Qt repaints
+only what moved. Because rendering only ever *reads* a snapshot of the state, a slow or silent
+sensor never stalls the UI.
 
 ### Project layout
 
 ```
-cluster.py          Kivy app: Dashboard + CarClusterApp; window/gauge config; render loop + demo
-start_cluster.py    Production entry point — spawns CAN + GPIO reader threads, runs the app
-model.py            SensorState / IoState — the thread-safe shared data model
-can_helper.py       read_can(): decode the FTCAN 2.0 tagged real-time broadcast into SensorState
-gpio_helper.py      read_io(): read GPIO pins into SensorState.io (+ change-logging)
-demo.py             simulate(t): the drive simulation used by no-CAN demo mode
-theme.py            All colours and layout constants
-widgets/
-  gauge.py          The analog Gauge (ticks, needle, arc, shift light)
-  center_info.py    The centre readout (CenterInfo) — micro-grid + BOOST/LAMBDA
-  top_alerts.py     TopAlerts: the tell-tale pill row + WiFi pill (TellTale)
-  readout.py        Small value-with-threshold-colour helper
-fonts/              Bundled fonts (Share Tech Mono, Compagnon, …)
-deploy.sh           Deploy to the Pi and manage its read-only overlay
-logs.sh             Tail the running cluster's logs from the Pi
+cluster_qml.py        Qt Quick app: SensorBridge QObject + view setup; demo/gesture wiring
+start_cluster_qml.py  Production entry point — spawns the reader threads, runs the app
+model.py              SensorState / IoState — the thread-safe shared data model
+can_helper.py         read_can(): decode the FTCAN 2.0 tagged real-time broadcast into SensorState
+gpio_helper.py        read_io(): read GPIO pins into SensorState.io (+ change-logging)
+gps_helper.py         read_gps(): NMEA position feed for the map layout (mock drive without GPS)
+bt_media_helper.py    Bluetooth now-playing metadata + cover art (iPhone A2DP/AVRCP)
+demo.py               DemoFeed: the drive simulation used by no-CAN demo mode
+decisions.py          UI-free decision logic: tell-tales, alarms, thresholds, bulb check
+dial_spec.py          Geometry + trail-colour spec for the big RPM dial
+map_geometry.py       Map projection, culling, ribbon extrusion (shared pipeline)
+theme.py              All colours and layout constants (mirrored by qml/Theme.qml)
+ring_item.py          Custom scene-graph item: the RPM dial's comet-trail ring
+map_item.py           Custom scene-graph item: the perspective street map
+qml/                  The QML scene (layouts, gauges, tell-tales, media UI)
+fonts/                Bundled fonts (Share Tech Mono, Compagnon, …)
+deploy.sh             Deploy to the Pi and manage its read-only overlay
+logs.sh               Tail the running cluster's logs from the Pi
 ```
+
+> The original **Kivy** implementation of the UI (`cluster.py`, `widgets/`) was retired on
+> 2026-08-07 after the QML build took over on the car; it lives in git history if ever needed.
 
 ## Running
 
-Dependencies are managed with **Poetry** (Python ≥3.10, Kivy, python-can, …).
+Dependencies are managed with **Poetry** (Python ≥3.10, PySide6, python-can, …).
 
 ```bash
 poetry install
 
 # Desktop preview (no CAN/GPIO): windowed, and it self-animates the demo loop
-poetry run python cluster.py
+poetry run python cluster_qml.py
 
 # Full run with CAN + GPIO reader threads (on the Pi)
-poetry run python start_cluster.py
+poetry run python start_cluster_qml.py
 ```
 
 `DEV` (env var, default `true`) gives a half-size preview window. On the Pi, production runs with
@@ -107,8 +114,8 @@ poetry run python start_cluster.py
 whenever no CAN frame has arrived for a few seconds.
 
 On the Pi the app is a **systemd service**, `can-cluster.service`, which runs
-`/usr/local/bin/start-can-cluster.sh` (sets the Kivy/KMS env, `cd`s to the project, runs
-`start_cluster.py`).
+`/usr/local/bin/start-can-cluster.sh` (sets the Qt eglfs/KMS env, `cd`s to the project, runs
+`start_cluster_qml.py`).
 
 ## Deploying to the Pi
 
@@ -151,7 +158,7 @@ Three names have to line up:
 1. **`gpio_helper.py`** — a `Pin` enum entry, e.g. `PARKING_BRAKE = 5` (name = BCM pin).
 2. **`model.py`** — an `IoState` field with the **same name lowercased**, e.g. `parking_brake: bool`.
    (`IoState.update()` drops any reading whose pin name has no matching field.)
-3. **`widgets/top_alerts.py`** — in `set_state`, point a pill key at it (`"brake": io.parking_brake`),
+3. **`decisions.py`** — in `compute_pills`, point a pill key at it (`"brake": io.parking_brake`),
    and make sure a matching entry exists in `PILLS`.
 
 Then `./deploy.sh`. To discover which physical switch is on which pin, run `./logs.sh gpio` and

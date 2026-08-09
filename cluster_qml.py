@@ -1,15 +1,15 @@
-"""Car Cluster Dashboard — QML/Qt Quick build (parallel to the Kivy cluster.py).
+"""Car Cluster Dashboard — QML/Qt Quick build.
 
-Same architecture as the Kivy app: the CAN/GPIO/GPS reader threads write into
-``model.SensorState``; here a 30 Hz timer mirrors that state into a
-``SensorBridge`` QObject whose properties QML binds to, and Qt repaints only
-what changed. Every property has its own change signal and ``tick()`` emits
-only the ones whose value actually moved, so a steady sensor costs no QML
-binding re-evaluations. All *decision* logic lives in the shared ``decisions``
-module (tell-tale states incl. the boot bulb check, the thresholds, the media
-toast) plus ``demo``/``gesture``; QML is presentation only. Unlike the Kivy
-build there is no bottom alarm banner — the critical alarms blink in the
-tell-tale row (owner's call, 2026-08-05).
+The CAN/GPIO/GPS reader threads write into ``model.SensorState``; here a
+30 Hz timer mirrors that state into a ``SensorBridge`` QObject whose
+properties QML binds to, and Qt repaints only what changed. Every property
+has its own change signal and ``tick()`` emits only the ones whose value
+actually moved, so a steady sensor costs no QML binding re-evaluations. All
+*decision* logic lives in the shared ``decisions`` module (tell-tale states
+incl. the boot bulb check, the thresholds, the media toast) plus
+``demo``/``gesture``; QML is presentation only. There is no bottom alarm
+banner — the critical alarms blink in the tell-tale row (owner's call,
+2026-08-05).
 
 Run standalone (self-animates via the no-CAN demo + mock GPS) or through
 ``start_cluster_qml.py`` for the full reader-thread setup.

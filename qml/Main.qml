@@ -1,6 +1,6 @@
 import QtQuick
 
-// Dashboard host (cluster.py Dashboard): one swappable content layout under
+// Dashboard host: one swappable content layout under
 // the global overlays (tell-tales, night dim, media toast). All layouts are
 // built up front so switching is instant and never re-runs the intro sweeps.
 // The active index lives Python-side (sensors.active_layout) so the stalk

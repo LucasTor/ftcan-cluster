@@ -13,16 +13,21 @@
 #   * bluez-alsa: the headless Bluetooth-audio daemon (no PulseAudio/PipeWire
 #     session needed — right fit for a read-only appliance)
 #   * bluealsa-aplay: pipes whatever any connected phone streams to an ALSA
-#     output. Which output: $1 or $BT_ALSA_DEV (default "default" — on a bare
-#     Pi 5 that's HDMI; once a USB/I2S DAC is fitted, rerun with e.g. "hw:1,0"
-#     or edit /etc/systemd/system/bluealsa-aplay.service).
+#     output, launched via tools/pi/bt_audio_out.sh which auto-routes to the
+#     car's USB DAC dongle ("GHW-123P") when present and falls back to
+#     "default" (HDMI) otherwise. Force a specific PCM with $1 or
+#     $BT_ALSA_DEV (e.g. "hw:1,0").
 #
 # Track metadata needs nothing extra: bluetoothd exposes it on D-Bus and
 # bt_media_helper.py picks it up. Idempotent — safe to rerun.
 set -euo pipefail
 
 [ "$(id -u)" = 0 ] || { echo "run as root (sudo)"; exit 1; }
-PCM="${1:-${BT_ALSA_DEV:-default}}"
+# empty = autodetect at service start (USB DAC -> default) via bt_audio_out.sh
+PCM="${1:-${BT_ALSA_DEV:-}}"
+BT_OUT="$(cd "$(dirname "$0")/.." && pwd)/tools/pi/bt_audio_out.sh"
+[ -f "$BT_OUT" ] || { echo "missing $BT_OUT"; exit 1; }
+chmod +x "$BT_OUT"
 
 echo ">> installing packages (bluez, bluez-alsa)"
 apt-get update
@@ -50,7 +55,7 @@ EOF
 # bluez-alsa daemon binary name differs across versions
 BLUEALSA_BIN="$(command -v bluealsad || command -v bluealsa || true)"
 [ -n "$BLUEALSA_BIN" ] || { echo "bluez-alsa daemon binary not found"; exit 1; }
-APLAY_BIN="$(command -v bluealsa-aplay)"
+command -v bluealsa-aplay >/dev/null || { echo "bluealsa-aplay not found"; exit 1; }
 
 # Use packaged systemd units when the distro ships them; write minimal ones
 # otherwise. A2DP source+sink are bluez-alsa's default profiles; -p a2dp-sink
@@ -73,17 +78,18 @@ WantedBy=multi-user.target
 EOF
 fi
 
-echo ">> writing bluealsa-aplay.service (output: $PCM)"
+echo ">> writing bluealsa-aplay.service (output: ${PCM:-autodetect — USB DAC, else default})"
 cat > /etc/systemd/system/bluealsa-aplay.service <<EOF
 [Unit]
-Description=BluezALSA playback (Bluetooth -> ALSA $PCM)
+Description=BluezALSA playback (Bluetooth -> ALSA)
 Requires=bluealsa.service
-After=bluealsa.service
+After=bluealsa.service sound.target
 
 [Service]
-# 00:00:00:00:00:00 = play audio from any connected device
-ExecStart=$APLAY_BIN --pcm=$PCM 00:00:00:00:00:00
+${PCM:+Environment=BT_ALSA_DEV=$PCM}
+ExecStart=$BT_OUT
 Restart=on-failure
+RestartSec=2
 
 [Install]
 WantedBy=multi-user.target

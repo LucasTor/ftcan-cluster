@@ -89,8 +89,17 @@ pi_sudo() {
   done
 }
 
-# Return 0 if the overlay (read-only) root is currently active.
-overlay_active() { pi 'findmnt -nro FSTYPE / | grep -qx overlay'; }
+# Return 0 if the overlay (read-only) root is currently active. Aborts if the
+# Pi can't be reached — an unreachable Pi must never read as "writable" (it
+# once printed "already writable" while the Pi was powered off).
+overlay_active() {
+  local fstype
+  fstype="$(pi 'findmnt -nro FSTYPE /')" || {
+    echo "ERROR: cannot reach the Pi to determine overlay mode." >&2
+    exit 1
+  }
+  [ "$fstype" = overlay ]
+}
 
 # The kernel boot_id is a fresh random UUID every boot — we use it to confirm a
 # reboot genuinely happened (rather than just seeing the still-up Pi answer).

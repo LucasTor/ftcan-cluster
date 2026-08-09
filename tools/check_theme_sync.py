@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Verify qml/Theme.qml still matches theme.py.
 
-The two palettes are hand-mirrored while both UI builds exist; this checker
+The two palettes are hand-mirrored (theme.py stays the source of truth —
+map_geometry.py / map_item.py import their constants from it); this checker
 turns silent drift into a failing exit code. Run from the repo root (it's also
 part of the pre-deploy sanity ritual):
 
@@ -29,8 +30,7 @@ QML = os.path.join(REPO, "qml", "Theme.qml")
 #   accent      — Azul Boreal accent introduced QML-side (theme.py's ACCENT is
 #                 the legacy pre-"Painel Gol" card blue, intentionally unequal)
 #   weightMain  — Qt font-matching workaround (all Compagnon faces share one
-#                 family name); Kivy's registered default font is already
-#                 Compagnon-Medium, so it has no constant to mirror
+#                 family name); theme.py has no constant to mirror
 SKIP = {"night", "dim", "accent", "weightMain"}
 
 NAMED = {"black": (0, 0, 0, 1), "white": (1, 1, 1, 1),

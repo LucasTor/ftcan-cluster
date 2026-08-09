@@ -5,6 +5,14 @@ but only inside the tmpfs overlay, so the Pi reverts to stock (Kivy cluster,
 no Bluetooth) at the next power cycle. This runbook replays it onto the real
 disk. Total time ~30 min, most of it the BlueZ build.
 
+> **2026-08-07: the Kivy build was removed from the repo** (the QML build is
+> the only UI now). The first deploy after that removal deletes `cluster.py` /
+> `start_cluster.py` / `widgets/` from the Pi (rsync `--delete`), so the
+> `start-can-cluster.sh.kivy` fallback launcher mentioned below **no longer
+> works** — rolling back to Kivy means `git checkout` of a pre-removal commit
+> on the Mac and a redeploy. The runbook is kept as the record of what was
+> installed.
+
 **Before starting: the Pi must not lose power while the filesystem is
 writable.** Do this with the ignition on / battery charger connected, and
 don't cut power until the final `--ro` completes.

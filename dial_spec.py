@@ -1,8 +1,8 @@
 """Geometry and trail-colour spec for the detail layout's big RPM dial.
 
-Single source for the three renderers of the same dial: the Kivy build
-(widgets/big_dial.py), the QML scene-graph ring (ring_item.py) and
-BigDial.qml (via ``SensorBridge.dial``). Pure Python, no UI imports.
+Single source for the two renderers of the same dial: the scene-graph ring
+(ring_item.py) and BigDial.qml (via ``SensorBridge.dial``). Pure Python, no
+UI imports.
 """
 
 START = -160.0        # 0 at ~6:40 (0 = top, +ve clockwise)
@@ -18,8 +18,9 @@ MAX_RPM = 8000.0
 REDLINE_RPM = 5000.0
 FADE_RPM = 700        # rpm over which the whole trail switches cyan -> red
 
-# Kivy's Line.width is a HALF-width: the band is extruded +-RING_W around the
-# centreline (inner 62, outer 318 — FBO-measured 2026-08-05). The face disc,
+# RING_W is a HALF-width (inherited from Kivy's Line.width semantics, which
+# the original dial was measured under): the band is extruded +-RING_W around
+# the centreline (inner 62, outer 318 — FBO-measured 2026-08-05). The face disc,
 # needle tip and rim dots key off the *nominal* outer edge instead:
 OUTER_R = RING_R + RING_W / 2
 

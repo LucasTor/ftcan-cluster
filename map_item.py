@@ -1,13 +1,12 @@
-"""Perspective street-map scene-graph item (QML build of widgets/map_view.py).
+"""Perspective street-map scene-graph item.
 
 All geometry (projection, culling, clipping, pose smoothing, mitred tapered
-ribbons) comes from ``map_geometry`` — shared with the Kivy MapView — but
-instead of ~600-900 Kivy Meshes per frame, all ribbons of one colour are
-stitched (with degenerate triangles) into a single triangle strip, giving 10
+ribbons) comes from ``map_geometry``; all ribbons of one colour are stitched
+(with degenerate triangles) into a single triangle strip, giving 10
 QSGGeometryNodes total: 2 glow layers x 3 glowing classes + 4 core classes.
 Fog and the car marker are drawn by MapLayout.qml on top of this item.
 
-Coordinates: the shared pipeline works in the Kivy design space (y up from the
+Coordinates: the shared pipeline works in a y-up design space (y up from the
 bottom of the 1920x720 window); this item flips to QML's y-down at the last
 step.
 """
@@ -153,7 +152,7 @@ class MapItem(QQuickItem):
                                len(buf))
             node.markDirty(QSGNode.DirtyGeometry)
 
-        # rolling redraw-cost log ([map] in the journal), same as the Kivy build
+        # rolling redraw-cost log ([map] in the journal)
         self._perf_acc += time.perf_counter() - t0
         self._perf_n += 1
         if self._perf_n >= 600:

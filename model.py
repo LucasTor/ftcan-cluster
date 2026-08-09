@@ -1,7 +1,7 @@
 """Typed, thread-safe sensor state shared between the reader threads and the UI.
 
 The CAN and GPIO reader threads write into a single ``SensorState`` instance;
-the Kivy dashboard reads from it ~30x/s. Centralising the schema here (instead
+the UI bridge reads from it ~30x/s. Centralising the schema here (instead
 of a bare dict of magic string keys) makes the producer/consumer contract
 explicit and turns key typos into attribute errors instead of silent misses.
 """
@@ -49,6 +49,7 @@ class SensorState:
     night: bool = False          # ECU day/night mode (night = dim the display)
     battery: float = 0.0         # battery voltage (V)
     fuel_level: float = 0.0      # %
+    odometer_km: float = 0.0     # total distance from the ESP32 sender (0 = absent)
     ethanol: float = 0.0         # flex-fuel ethanol content (%) from the FuelTech flex sensor
     # exhaust gas temperature, per cylinder (°C) — fed by the EGT-4 CAN module
     egt1: float = 0.0

@@ -6,14 +6,18 @@ Context and hard-won facts for working on this repo. Read this before making cha
 
 A digital gauge cluster for a **1992 VW Gol G1** (turbo, "Azul Boreal" blue). It runs on a
 **Raspberry Pi 5** (Armbian, Debian bookworm) on a **1920×720** display, reading engine data
-from a **FuelTech ECU over CAN (FTCAN 2.0)** and switch inputs over **GPIO**. UI is **Kivy**
-(SDL2 / KMS-DRM, no desktop). The look is minimal/dark with an Azul Boreal blue accent
-(modelled on a Claude Design mockup, "Painel Gol Minimal").
+from a **FuelTech ECU over CAN (FTCAN 2.0)** and switch inputs over **GPIO**. UI is
+**QML/Qt Quick** (PySide6, eglfs KMS-DRM, no desktop) — see "The UI (QML build)" below.
+The look is minimal/dark with an Azul Boreal blue accent (modelled on a Claude Design
+mockup, "Painel Gol Minimal").
 
-There is also a **complete QML/Qt Quick twin of the UI** (see "The QML build" below) —
-same backend, parallel view layer. **As of 2026-08-06 the QML build IS what runs on the
-car** (launcher → `start_cluster_qml.py` under Qt eglfs); the Kivy launcher is preserved
-at `/usr/local/bin/start-can-cluster.sh.kivy` as the rollback path.
+**History:** the cluster was originally built in Kivy; a QML twin was written 2026-08-04,
+became the car's boot service 2026-08-06, and the **Kivy build (`cluster.py`,
+`start_cluster.py`, `widgets/`) was removed from the repo 2026-08-07** — it lives in git
+history (last commit with it: the one before the removal). The Pi still has a
+`start-can-cluster.sh.kivy` launcher from the permanent install, but it is **dead as a
+fallback once a post-removal deploy runs** (rsync `--delete` removes the Kivy sources);
+rolling back to Kivy would mean checking out a pre-removal commit and deploying that.
 
 ## The deployment is the tricky part — read this
 
@@ -42,45 +46,40 @@ at `/usr/local/bin/start-can-cluster.sh.kivy` as the rollback path.
 ## You cannot see the screen — how to verify
 
 - The app runs headless via systemd `can-cluster.service` → `/usr/local/bin/start-can-cluster.sh`
-  → `poetry run python start_cluster_qml.py` (QML build since 2026-08-06; the Kivy
-  launcher is preserved at `start-can-cluster.sh.kivy`). Confirm health with the journal (you're in the
+  → `poetry run python start_cluster_qml.py`. Confirm health with the journal (you're in the
   `systemd-journal` group, no sudo): `./logs.sh`, `./logs.sh gpio`, `./logs.sh 100`.
-  "Service active, 0 restarts, no traceback, reached `Start application main loop`" = it built
-  all widgets and is running.
-- **For visual checks, render components locally and screenshot them.** This Mac has a real
-  display, so a Kivy harness works. Pattern: set `KIVY_METRICS_DENSITY=1` + `KIVY_DPI=96`
-  (match the Pi — otherwise Retina density 2 doubles every font), `DEV=false`, `Window.size`,
-  build the widget at its **real pixel size** (gauges are 600×600), `Clock.schedule_once` to set
-  values then `Window.screenshot(name='/tmp/x.png')`, then `Read` the PNG.
-  - Do **not** render the full 1920×720 dashboard window (too wide for the screen / owner asked
-    not to). Render one gauge / the centre card / the alert row in a window just big enough.
-  - Widgets position with absolute coords + `WINDOW_HEIGHT` (720) and `Window.width`, so to see
-    them at true position the window must be 720 tall (e.g. 1280×640/720 for two gauges).
-  - Throwaway harness file: name it `_capture.py`, delete it before deploying.
-- **Gotcha:** if you set a Label's text *and* screenshot in the same Clock callback, the shot is
-  one frame stale (shows the old text). Set values ~1s before the screenshot.
+  "Service active, 0 restarts, no traceback" = it built the scene and is running.
+- **For visual checks, render locally and screenshot.** This Mac has a real display: run a
+  `scratchpad/qml_capture.py`-style harness — a real window at `DEV=true` half-scale
+  (960×360); the Retina grab is exactly 1920×720. The offscreen platform **cannot** render
+  the map/ring (it forces the software backend, which skips custom geometry nodes) — a real
+  window is required for those. Mac-only gotcha: grabs can flakily lose custom-node regions
+  when other windows occlude the test window (compositor artifact — re-run with the window
+  unobstructed before believing a bad grab). Irrelevant on the Pi (eglfs fullscreen, no
+  compositor). Throwaway harness files: keep them in the scratchpad, never deploy them.
 
 ## Data flow (how a value reaches a pixel)
 
 ```
 CAN thread (can_helper.read_can) ─┐
-                                  ├─→ SensorState (model.py, thread-safe) ─→ Dashboard.update() @30Hz ─→ widgets
-GPIO thread (gpio_helper.read_io)─┘        (start_cluster.py spawns both threads)
+                                  ├─→ SensorState (model.py, thread-safe) ─→ SensorBridge.tick() @30Hz ─→ QML bindings
+GPIO thread (gpio_helper.read_io)─┘        (start_cluster_qml.py spawns the reader threads)
 ```
 
 - `model.SensorState` is the single shared state (a `@dataclass` with a lock). `update(dict)`
   merges decoded CAN frames and stamps a CAN-activity clock (`since_can()`); reader threads
-  write it, the Kivy loop reads it. `IoState` is the GPIO sub-state.
-- **No-CAN demo mode:** if `since_can() > 3s` (bench / not in car), `CarClusterApp` feeds
-  `demo.simulate(t)` into the state so the cluster animates. Real CAN frames take over instantly.
-  Running `cluster.py` standalone (no CAN) therefore self-animates.
+  write it, the bridge's 30 Hz tick reads it. `IoState` is the GPIO sub-state.
+- **No-CAN demo mode:** if `since_can() > 3s` (bench / not in car), `demo.DemoFeed` feeds
+  simulated values into the state so the cluster animates. Real CAN frames take over instantly.
+  Running `cluster_qml.py` standalone (no CAN) therefore self-animates.
 
 ## Wiring GPIO → tell-tale (3 names must line up)
 
 `gpio_helper.Pin.<NAME>` (lowercased) **must equal** an `IoState` field name **must equal** the
-key used in `TopAlerts.set_state` / `PILLS`. `IoState.update()` silently drops readings whose pin
-name has no matching field. Then `set_state` maps `io.<field>` → a pill key. To add one: add the
-`Pin`, add the `IoState` field, add the `set_state` line, add/keep the `PILLS` entry, deploy.
+key used in `decisions.compute_pills` / `PILLS`. `IoState.update()` silently drops readings whose
+pin name has no matching field. Then `compute_pills` maps `io.<field>` → a pill key. To add one:
+add the `Pin`, add the `IoState` field, add the `compute_pills` line, add/keep the `PILLS` entry,
+deploy.
 
 ## FTCAN 2.0 (the CAN side) — important
 
@@ -111,9 +110,10 @@ name has no matching field. Then `set_state` maps `io.<field>` → a pill key. T
 ## The map layout (third layout, `map`)
 
 - **NFS-style perspective street map** of São Marcos - RS at the car's GPS position:
-  heading-up, car chevron fixed near the bottom, glowing tapered road ribbons (Kivy `Mesh`
-  triangle strips — `Line` can't taper, and band approximations show visible steps). Pieces:
-  `widgets/map_view.py` (roads/fog/marker), `gps_helper.py` (position feed), `map_data.json`
+  heading-up, car chevron fixed near the bottom, glowing tapered road ribbons (triangle
+  strips — plain lines can't taper, and band approximations show visible steps). Pieces:
+  `map_geometry.py` (shared pipeline) + `map_item.py` (scene-graph renderer) +
+  `qml/MapLayout.qml` (fog/marker/HUD), `gps_helper.py` (position feed), `map_data.json`
   (baked offline road data — the Pi has no internet). A satellite ground-texture layer
   (`ground_fx.py` + `map_texture.jpg`) was built and then removed at the owner's request
   (didn't like it); it's in this repo's session history if ever wanted again.
@@ -138,10 +138,11 @@ name has no matching field. Then `set_state` maps `io.<field>` → a pill key. T
 - **Baked data:** OSM roads (Overpass, clipped to 12.5 km radius = 25x25 km coverage,
   Douglas-Peucker'd, unnamed <30 m residential stubs demoted to "service" class — they're
   real half-mapped street entrances). ~1.7k road chunks; a 1 km-cell spatial index in
-  `MapView` keeps per-frame culling proportional to local density, not map size. Bake script
+  `map_geometry.RoadMap` keeps per-frame culling proportional to local density, not map size. Bake script
   lives in the session scratchpad; re-baking needs internet on the Mac. Projection origin
   -28.970008, -51.071114; local metres via equirectangular.
-- **Perf:** every frame rebuilds ~600-900 meshes (cores + 2 glow layers). The journal gets
+- **Perf:** every frame restitches all visible ribbons into 10 triangle strips (2 glow
+  layers × 3 glowing classes + 4 core classes; ~2 ms/frame on the Pi). The journal gets
   `[map] redraw avg X.Xms over 600 frames` every ~20 s — check it after deploying map changes;
   glow layers are the first knob if the Pi can't hold 30 fps.
 
@@ -150,10 +151,11 @@ name has no matching field. Then `set_state` maps `io.<field>` → a pill key. T
 - EDID identifies as "GRA (Graphica Computer) HD Display", 2020, preferred mode 1920×720.
 - **DDC/CI is NOT implemented** — the panel serves EDID but "DDC communication failed"
   (`ddcutil detect` → Invalid display; `ddcutil` is already installed on the Pi). So HDMI
-  brightness control is off the table; night dimming stays the `NightDim` overlay, and the
-  only hardware route would be a backlight-PWM pin mod on the panel's driver board.
+  brightness control is off the table; night dimming stays the palette-level `Theme.d()`
+  dim, and the only hardware route would be a backlight-PWM pin mod on the panel's driver
+  board.
 - The EDID **does** advertise HDR10 (PQ EOTF, max-luminance code 96 ≈ 400 nits claimed) —
-  moot for us: Kivy/SDL2 has no HDR path and the cluster's dark flat UI wouldn't benefit.
+  moot for us: our stack has no HDR path and the cluster's dark flat UI wouldn't benefit.
 - 1920×720 is a non-CEA mode, so the KMS driver defaults to **full-range RGB** output —
   the near-black theme background renders correctly (no washed-grey limited-range issue).
 
@@ -162,15 +164,16 @@ name has no matching field. Then `set_state` maps `io.<field>` → a pill key. T
 - **Flash-and-hold gesture** on the high-beam stalk cycles layouts: one short flash
   (<0.45 s), release (<0.9 s), then pull and hold (≥0.6 s). Detector is `gesture.py`
   (pure logic, unit-tested against normal high-beam / single & double flash-to-pass —
-  none of them fire); `Dashboard.update` samples `state.io.high_beam` through it. The
+  none of them fire); the bridge's tick samples `state.io.high_beam` through it. The
   owner rejected touch input (fingerprints on the display). **Live-verified 2026-07-30** —
   the owner fired it 6 times in a row on the real stalk (first tries were rapid flicks,
   which correctly did NOT fire; flash-then-hold fired every time).
 
 ## In-flight / TODO
 
-- **Street name + GPS clock (2026-08-06, QML build only, Mac-verified, NOT yet
-  deployed/seen on the car):** map layout shows the current road name bottom-left
+- **Street name + GPS clock (2026-08-06, DEPLOYED same day —
+  eyes-on-screen pending; with no USB GPS plugged the car shows the MOCK drive's
+  street names and the Pi's stale clock, so plug the VK-162 for real data):** map layout shows the current road name bottom-left
   (under KM/H) and every layout gets a wall clock top-right (Main.qml overlay,
   right-aligned with the map compass below it). Pieces: `map_names.json` (separate
   name layer — the render bake strips names; baked by `tools/bake_map_names.py`,
@@ -180,8 +183,8 @@ name has no matching field. Then `set_state` maps `io.<field>` → a pill key. T
   has no DST since 2019) fed by new `SensorState.gps_time_utc/_mono` stamped from
   RMC time+date (A-status sentences only; the Pi has no RTC, GPS is the only true
   time source — clock shows blank until first fix). The mock drive feeds system
-  time so the bench clock runs. Kivy build untouched (reads none of this).
-- **Session peaks (2026-08-06, QML build only, Mac-verified, NOT yet deployed):**
+  time so the bench clock runs.
+- **Session peaks (2026-08-06, DEPLOYED same day):**
   `decisions.PeakTracker` (max rpm/boost/speed/EGT since power-on; demo feeds it
   on the bench but the first real CAN frame after a demo episode resets it) →
   bridge `peak_*` props → `qml/PeaksTile.qml` in the detail grid's bottom-right
@@ -189,14 +192,27 @@ name has no matching field. Then `set_state` maps `io.<field>` → a pill key. T
   tile, which duplicated BOOST** (both bound `layout.boost`).
   The (700, 480) slot must STAY empty — it's clearance for the big RPM readout's
   right edge at 4-digit values (a tile there clips the readout).
-- **Odometer: FTCAN 2.0 does NOT broadcast one.** Full DataID table
-  (0x0000–0x02DF) extracted from this repo's spec PDF and checked 2026-08-06 —
-  no total-distance measure exists; closest is `0x01B3 Fuel Total Consumption`
-  (ECU-persisted, has a reset button). Worth one `log_realtime()` run on the car
-  to look for undocumented DataIDs, but don't expect it. Realistic routes: the
-  owner's ESP32 sender integrates wheel speed off the bus and broadcasts a custom
-  DataID (it has flash — survives power cuts, unlike the Pi's overlayroot tmpfs),
-  or a session-only trip counter on the Pi.
+- **Odometer (owner wants the FT ECU's "Hodômetro" exclusively — no ESP32
+  accumulator):** the rev-043 spec table (0x0000–0x02DF, fully extracted
+  2026-08-06) lists NO odometer measure, **but the real ECU broadcasts an
+  undocumented DataID gap 0x01B9–0x01BF** (right after `0x01B3 Fuel Total
+  Consumption`; dump.txt shows `0x01BE = 271` there) — prime suspects, since
+  the firmware's Hodômetro postdates the spec revision. To pin it: note the
+  dash odometer (total AND trip, km), run `tools/odo_hunt.sh` with the car ON
+  (stdlib-only capture via ssh — no root, no python-can needed), drive, run
+  again, `decode_dump.py --diff` the two captures; the DataID that grew by the
+  distance driven is it (ratio = scale; watch for a 16-bit wrap / hi-lo pair —
+  `0x01B9 = 0x8000` in the dump may be a pair half). Then map it in
+  `can_helper.MEASURE_MAP` → `SensorState.odometer_km` (field already exists)
+  and add the display. **Live findings 2026-08-06 (car on, engine off):** the
+  hunt tool works; dash shows Total 25.8 / Parcial 25.8 km and its Odômetro
+  "Ativado" toggle is ON; `0x01BE` is STATIC at 271 across months with the dash
+  at 25.8 → NOT the odometer (maybe total fuel L ×0.1); enabling the toggle
+  added no new measure at idle; the undocumented simplified frames
+  0x14080604–08 broadcast all-zeros. Next: capture → short drive → capture,
+  `decode_dump.py --diff` — a counter that grew by the km driven is it. If
+  nothing moves even when driving, it isn't broadcast and would need the
+  FTManager request/response protocol.
 
 - **Fan + 2-step tell-tales:** fed by the tagged-broadcast reader in `can_helper.py`
   (`DATAID_LAUNCH 0x0008` → `two_step`, `DATAID_FAN 0x004D` "ECU Eletro Fan" → `radiator_fan`).
@@ -217,8 +233,23 @@ name has no matching field. Then `set_state` maps `io.<field>` → a pill key. T
   on the Pi as a live monitor. To provision: `sudo tools/setup_bluetooth.sh [pcm]` then
   `tools/bt_pair.sh`, BOTH during a `--rw` window with internet — **pairing keys in
   `/var/lib/bluetooth` are tmpfs under overlayroot**, so pairing while read-only evaporates
-  at power-off. Audio out needs a USB/I2S DAC (Pi 5 has no analog jack; until then the PCM
-  default lands on HDMI). **Cover art: WORKING (verified on the car with the owner's
+  at power-off. **Audio out: the owner's USB DAC dongle ("GHW-123P", USB ID `0020:0b21`,
+  serial 20210726905926 — class-compliant 2ch in/out 48 kHz, verified working on the Mac
+  2026-08-08).** `tools/pi/bt_audio_out.sh` (the ExecStart of bluealsa-aplay.service since
+  2026-08-08) auto-routes to it at service start: product-string match in
+  `/proc/asound/cards` (never card number — the vc4 HDMI cards shuffle numbering), fallback
+  any USB-Audio card, then `default`/HDMI; `plughw:` so ALSA converts 44.1 kHz A2DP to the
+  DAC's 48 kHz; unmutes/maxes the card's mixer every start (overlayroot forgets ALSA state).
+  Test with `tools/pi/bt_audio_out.sh --resolve`; force a PCM via the unit's
+  `BT_ALSA_DEV` env (`setup_bluetooth.sh [pcm]` bakes it). **The routing is code-only so
+  far — the Pi's unit still says `--pcm=default`: rerun `sudo tools/setup_bluetooth.sh` in
+  a `--rw` window to rewrite it (dongle not required to be present; it falls back to
+  `default` until one appears at a boot).** 2026-08-08 attempt stalled physically: the
+  GHW-123P was put in the Pi's USB-C port, which is power/gadget only — never a host port;
+  a DAC must go in a USB-A port. The owner ordered a USB-A dongle (arriving ~2026-08-09);
+  its product string will differ from GHW-123P, which is fine — the resolver's any-USB-Audio
+  fallback catches it (or add its string to `BT_DAC_MATCH`). (Pi 5 has no analog jack,
+  hence the USB dongle.) **Cover art: WORKING (verified on the car with the owner's
   iPhone 2026-08-06). PERMANENT since 2026-08-06: `tools/pi/make_permanent.sh` was
   executed on the real disk (docs/permanent-deploy.md is the runbook) — phone paired
   as trusted under the new stack, alias "Gol 🚙💨" stored, all of it verified surviving
@@ -264,7 +295,7 @@ name has no matching field. Then `set_state` maps `io.<field>` → a pill key. T
   8. BlueZ 5.87 nests players at `.../dev_XX/avrcp/player0` (5.66: `.../dev_XX/player0`)
      — anything deriving the device path from the player path must handle both
      (`bt_media_helper._DEV_RE`).
-  **Display (QML build ONLY, owner's call — the Kivy build has no media UI):** a transient
+  **Display:** a transient
   bottom-centre toast on track change / phone connect (`qml/MediaToast.qml`; envelope +
   lines from `decisions.MediaToast`, driven via bridge `toast_*` props; hidden while the
   alarm banner is up and on the map layout) plus a persistent top-left now-playing on the
@@ -288,22 +319,18 @@ name has no matching field. Then `set_state` maps `io.<field>` → a pill key. T
   `vw-logo.avif` is kept in the repo. If retrying, prefer a built-in plymouth image theme over a
   hand-written script theme, and you'll need the owner to confirm placement on the real screen.
 
-## The QML build (parallel UI, 2026-08-04)
+## The UI (QML build, 2026-08-04; the only build since 2026-08-07)
 
-A full Qt Quick port of the cluster lives alongside the Kivy one — same three layouts
-(street / detail / map), tell-tales incl. bulb check, intro sweeps, demo mode,
-flash-and-hold gesture. (The Kivy build's bottom alarm banner was **removed from the QML
-build** 2026-08-05, owner's call — the critical alarms already blink in the tell-tale
-row; `AlarmBar.qml` deleted, `alarms` dropped from the bridge. The map HUD also lost its
-coords readout, and gained the top-left NowPlaying.) **DEPLOYED 2026-08-06: the QML
-build is now the car's boot service** (installed by `tools/pi/make_permanent.sh`;
+A Qt Quick cluster — three layouts (street / detail / map), tell-tales incl. bulb check,
+intro sweeps, demo mode, flash-and-hold gesture. (There is no bottom alarm banner —
+removed 2026-08-05, owner's call — the critical alarms blink in the tell-tale row. The
+map HUD has no coords readout, and shows the top-left NowPlaying.) **DEPLOYED
+2026-08-06: it is the car's boot service** (installed by `tools/pi/make_permanent.sh`;
 launcher env: eglfs + `tools/pi/eglfs_kms.json` → /dev/dri/card1, `QSG_RENDER_LOOP=basic`,
-`CAN_DEBUG=false`; map redraw ~2 ms/frame on the Pi). The Kivy build stays in the repo
-as the fallback — `start-can-cluster.sh.kivy` on the Pi restores it. The QML build
-goes beyond the Kivy build in three deliberate ways: layouts
+`CAN_DEBUG=false`; map redraw ~2 ms/frame on the Pi). Notable behaviours: layouts
 switch via an infinite vertical carousel slide (300 ms; every switch slides up — a
 continuous `carouselPos` only ever advances and slots sit at wrapped offsets), the view
-runs 4x MSAA, and night mode is **palette-level** instead of the Kivy black veil —
+runs 4x MSAA, and night mode is **palette-level** —
 `Theme.d()` dims informational colours to ~45% while tell-tales, alarms, the shift
 light and EGT status dots stay full-brightness (the custom `ring_item`/`map_item`
 take a `dim` property since their colours never pass through QML).
@@ -311,17 +338,18 @@ take a `dim` property since their colours never pass through QML).
 - **Files:** `qml/` (all QML; `Theme.qml` mirrors `theme.py` — checked by
   `tools/check_theme_sync.py`, run it after touching either), `cluster_qml.py`
   (SensorBridge QObject; QML is presentation only), `map_item.py` / `ring_item.py`
-  (custom scene-graph items), `start_cluster_qml.py` (thread launcher twin).
-  Backend (`model`, `demo`, `gesture`, `can/gpio/gps_helper`) is shared unmodified.
-- **Shared decision/geometry modules (2026-08-05 refactor — BOTH builds consume
-  these; edit them, not per-build copies):** `decisions.py` (all thresholds,
+  (custom scene-graph items), `start_cluster_qml.py` (production entry point).
+  Backend: `model`, `demo`, `gesture`, `can/gpio/gps/bt_media_helper`.
+- **Decision/geometry modules (UI-free — edit these, not the QML, for
+  behaviour/threshold changes):** `decisions.py` (all thresholds,
   the PILLS spec incl. icons/colour names, `compute_pills`/`compute_alarms`,
   `BulbCheck`, `wifi_connected`, intro-sweep timing, layout names/startup),
   `dial_spec.py` (big-dial geometry + comet-trail hue; BigDial.qml reads it via
   the bridge's constant `dial`/`intro` maps), `map_geometry.py` (map projection
   constants, road styles, `RoadMap` culling/clipping, `SmoothedPose`, ribbon
-  extrusion — map_view.py and map_item.py are thin adapters; verified
-  pixel-identical to the pre-refactor renderer), `demo.DemoFeed` (no-CAN feed).
+  extrusion — map_item.py is a thin adapter), `demo.DemoFeed` (no-CAN feed).
+  This split predates the Kivy build's removal (both frontends consumed them)
+  and stays — it keeps logic testable and out of the view layer.
 - **SensorBridge emits per-property change signals** (generated in the class
   body from `_SENSOR_FLOATS`), not one global tick signal: `tick()` compares
   each mirrored value and fires only what moved, so steady sensors cost no QML
@@ -332,9 +360,9 @@ take a `dim` property since their colours never pass through QML).
   Pi/linux = `6.7.3`, the last release whose manylinux aarch64 wheel (2_31) installs
   on bookworm's glibc 2.36 (needs python <3.13; Pi runs 3.11). Mac/darwin = `6.11.x`,
   verified with the custom scene-graph items on 3.13 and 3.14. Avoid 6.10.x — it
-  crashed in Python scene-graph overrides. The project pins `python <3.14` because
-  Kivy 2.3.1 has no cp314 wheels — the Mac poetry env runs **3.13** so the Kivy and
-  QML builds share one env (`poetry env use python3.13`).
+  crashed in Python scene-graph overrides. The Mac poetry env runs **3.13**
+  (`poetry env use python3.13`); the `python <3.14` pin dates from the Kivy era
+  (no cp314 wheels) and is kept simply because 3.13 is what's verified.
 - **Python scene-graph rules (violating these = blank/segfaulting items):**
   keep `QSGGeometry.defaultAttributes_*()` in a module-level global (the binding hands
   you a temporary; QSGGeometry stores a pointer into it); keep Python refs to
@@ -351,14 +379,13 @@ take a `dim` property since their colours never pass through QML).
   a long debug session; re-run with the window unobstructed before believing a bad
   grab). Irrelevant on the Pi (eglfs fullscreen, no compositor).
 - **Pi bring-up REHEARSED 2026-08-05, made PERMANENT 2026-08-06** (via
-  `tools/pi/make_permanent.sh`). The rehearsal: the QML build ran 30 s on the car's panel under eglfs
-  with zero Qt errors, live ECU CAN flowing, all reader threads healthy, Kivy service
-  restored after. The verified recipe (redo all of this in `--rw` to make it stick):
+  `tools/pi/make_permanent.sh`). The verified recipe (redo all of this in `--rw` to
+  make it stick):
   1. `pip install PySide6-Essentials==6.7.3` into root's poetry venv
      (`/root/.cache/pypoetry/virtualenvs/can-cluster-jqod14ML-py3.11`; the
      manylinux_2_31 wheel installs fine on bookworm glibc 2.36).
   2. `apt-get install libfontconfig1 libxkbcommon0 libinput10` — Qt needs these and
-     the Kivy/SDL stack never pulled them in (first failure mode: libfontconfig).
+     the original Kivy/SDL stack never pulled them in (first failure mode: libfontconfig).
   3. **The PySide6 wheel omits `libQt6EglFsKmsGbmSupport.so.6`** (manylinux forbids
      linking libgbm), which breaks the whole eglfs_kms integration ("Failed to load
      EGL device integration eglfs_kms"). Fix: copy `tools/pi/
@@ -372,9 +399,9 @@ take a `dim` property since their colours never pass through QML).
      `{ "device": "/dev/dri/card1" }`, plus `QSG_RENDER_LOOP=basic`, `DEV=false`.
      The panel's preferred 1920×720 mode is picked automatically — no mode config
      needed.
-  5. Stop `can-cluster.service` first (it holds the DRM master); keep it as the boot
-     service / fallback until the QML build has eyes-on-screen approval.
-- Fonts: Kivy's "bold" is Compagnon-**Medium** + synthetic bold — QML must use
+  5. Stop `can-cluster.service` first (it holds the DRM master) before any manual
+     run — the service and a manual instance can't share the display.
+- Fonts: the cluster's "bold" is Compagnon-**Medium** + synthetic bold — use
   `font.bold: true` over Medium. `Compagnon-Bold.otf` is a decorative outline face
   that looks nothing like the cluster's digits; don't use it. **Qt trap (found
   2026-08-06): every Compagnon file reports the same family name ("Compagnon") and
@@ -382,14 +409,14 @@ take a `dim` property since their colours never pass through QML).
   are the identical string and a plain `fontMain` request silently renders LIGHT.**
   Any non-bold `fontMain` text must pair with `font.weight: Theme.weightMain`
   (600 = exact match on Medium); bold texts already land on Medium via weight 700.
-  Kivy is immune (it registers the Medium *file* as the default font).
 
 ## Conventions
 
 - `DEV` (env, default `true`): halves the window + density 1 for desktop preview. **Production
   launcher sets `DEV=false`** (full window, no demo-loop interference). Don't rely on `DEV` for
   the no-CAN demo — that's keyed off `since_can()`, independent of `DEV`.
-- Match existing style: `theme.py` holds all colours/sizes; widgets pull from it. Fonts are loaded
-  by path (`fonts/ShareTechMono-Regular.ttf`, etc.) so the working dir must be the repo root
+- Match existing style: `theme.py` holds all colours/sizes (mirrored by `qml/Theme.qml` —
+  keep them in sync via `tools/check_theme_sync.py`). Fonts are loaded by path
+  (`fonts/ShareTechMono-Regular.ttf`, etc.) so the working dir must be the repo root
   (the systemd launcher `cd`s there).
 - Changes are typically left **uncommitted** unless the owner asks to commit.

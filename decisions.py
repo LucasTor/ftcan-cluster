@@ -1,11 +1,10 @@
 """Shared, UI-free decision logic for the cluster.
 
-Both frontends — the Kivy build (cluster.py / widgets/top_alerts.py) and the
-QML build (cluster_qml.py SensorBridge) — must render the same decisions:
-which tell-tales are lit, which critical alarms are active, the boot
-bulb-check animation. This module is the single source for those decisions
-and their thresholds, so a tuning change lands in both builds at once.
-Pure Python: no Kivy, no Qt.
+The frontend (cluster_qml.py SensorBridge) renders these decisions: which
+tell-tales are lit, which critical alarms are active, the boot bulb-check
+animation. This module is the single source for those decisions and their
+thresholds. (It also fed the retired Kivy build, removed 2026-08-07 — that's
+why it exists as a separate layer.) Pure Python: no Qt.
 """
 
 import os

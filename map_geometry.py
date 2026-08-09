@@ -1,12 +1,11 @@
 """Shared geometry pipeline for the perspective street map.
 
-Single source for everything both map renderers — widgets/map_view.py (Kivy
-Meshes) and map_item.py (QML scene-graph strips) — must agree on: the
-projection constants, road/glow styling, the baked-road spatial index and
-culling, pose smoothing, depth clipping and the mitred tapered-ribbon
-extrusion. Each view only adapts the output (Kivy keeps y-up design space and
-interleaves texture coords; QML flips to y-down and stitches one strip per
-colour). Pure Python, no UI imports.
+Single source for everything the map renderer (map_item.py, QML scene-graph
+strips) needs: the projection constants, road/glow styling, the baked-road
+spatial index and culling, pose smoothing, depth clipping and the mitred
+tapered-ribbon extrusion. The pipeline works in a y-up design space;
+map_item.py flips to y-down and stitches one strip per colour. Pure Python,
+no UI imports.
 
 Geometry pipeline, per frame:
 
