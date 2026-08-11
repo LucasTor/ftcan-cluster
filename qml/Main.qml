@@ -81,10 +81,25 @@ Rectangle {
     // (no veil), so tell-tales and alarms stay full-brightness at night
     Binding { target: Theme; property: "night"; value: sensors.night }
 
+    // ACC head-unit mode: the fullscreen now-playing fades over the layouts
+    // when the car is off (only the clock stays on top of it)
+    MediaScreen {
+        opacity: sensors.acc_mode ? 1 : 0
+        visible: opacity > 0.01
+        Behavior on opacity { NumberAnimation { duration: 500 } }
+    }
+
     // global overlays — declared after the layouts so they draw on top
     // (no bottom alarm banner here: the critical alarms blink in the
     // tell-tale row — lambda/egt/temp/oil have blinks=true)
-    TopAlerts { y: 24 }
+    // the tell-tale row hides in ACC mode (owner's call — the media screen
+    // stays clean like an OEM unit; the car is off, so nothing to warn about)
+    TopAlerts {
+        y: 24
+        opacity: sensors.acc_mode ? 0 : 1
+        visible: opacity > 0.01
+        Behavior on opacity { NumberAnimation { duration: 500 } }
+    }
     MediaToast {}
     // GPS wall clock (blank until the first fix) — top-right on every layout,
     // right-aligned with the map compass below it

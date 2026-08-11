@@ -120,20 +120,9 @@ busctl status org.bluez.obex >/dev/null || { echo "ERROR: obexd not on bus"; exi
 echo "== [6/7] QML launcher (Kivy preserved as .kivy fallback)"
 L=/usr/local/bin/start-can-cluster.sh
 [ -f "$L.kivy" ] || cp "$L" "$L.kivy"
-cat > "$L" <<EOF
-#!/bin/bash
-# QML cluster launcher (Qt eglfs on KMS).
-# Fallback to Kivy: cp $L.kivy $L && systemctl restart can-cluster.service
-export DEV=false
-export CAN_DEBUG=false
-export QT_QPA_PLATFORM=eglfs
-export QT_QPA_EGLFS_KMS_CONFIG=$REPO/tools/pi/eglfs_kms.json
-export QSG_RENDER_LOOP=basic
-
-cd $REPO
-exec /root/.local/bin/poetry run python start_cluster_qml.py
-EOF
-chmod +x "$L"
+# the launcher lives in the repo (game-mode loop included; REPO defaults to
+# /home/lucas/can-cluster inside it)
+install -m 755 "$REPO/tools/pi/start-can-cluster.sh" "$L"
 systemctl restart can-cluster.service
 sleep 6
 systemctl is-active can-cluster.service >/dev/null \

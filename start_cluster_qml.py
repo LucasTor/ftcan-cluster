@@ -22,9 +22,10 @@ if __name__ == '__main__':
     if os.environ.get('CAN_DEBUG', 'true').lower() == 'true':
         ex.submit(log_realtime)
 
-    run_cluster(state)
+    rc = run_cluster(state)
 
     # The reader threads block forever in their read loops and are non-daemon
     # (executor threads), so a normal exit would hang joining them. Nothing
-    # here needs graceful teardown — state is in-memory only.
-    os._exit(0)
+    # here needs graceful teardown — state is in-memory only. The exit code
+    # passes through: EXIT_GAME tells the launcher loop to run the emulator.
+    os._exit(rc)

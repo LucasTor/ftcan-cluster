@@ -19,7 +19,10 @@ Rectangle {
     color: Qt.rgba(0.016, 0.024, 0.04, 0.94)
     border.width: 1
     border.color: Theme.hairline
-    opacity: sensors.toast_alpha * (sensors.active_layout === 2 ? 0 : 1)
+    // hidden on the map (its NowPlaying) and in ACC mode (the media screen
+    // already shows the same track fullscreen)
+    opacity: sensors.toast_alpha
+             * (sensors.active_layout === 2 || sensors.acc_mode ? 0 : 1)
     visible: opacity > 0.01
 
     Rectangle {   // album art (real cover when fetched, placeholder disc else)

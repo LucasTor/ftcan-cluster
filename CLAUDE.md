@@ -214,14 +214,83 @@ deploy.
   nothing moves even when driving, it isn't broadcast and would need the
   FTManager request/response protocol.
 
-- **Fan + 2-step tell-tales:** fed by the tagged-broadcast reader in `can_helper.py`
+- **ACC head-unit + game mode (2026-08-10 — DEPLOYED + PROVISIONED, verified
+  live on the bench Pi same day; only the ignition-line wiring and DAC audio
+  are pending):** the owner is rewiring the Pi's power to the
+  ignition's **ACC** circuit (ECU stays on the ignition-ON line; push-to-start,
+  so no crank dropout), and the **ECU's 12 V line gets sensed on a spare GPIO
+  input** → `Pin.IGNITION` (=20, old input B; rename D/E instead if the wire
+  lands there — discover via `./logs.sh gpio`; if it reads ON with the car off,
+  add it to `gpio_helper.INVERTED`). Mode logic (`decisions.acc_active`): car ON
+  = ignition sense OR CAN activity → gauges, always; both dead >3 s → **ACC
+  mode**, production only (`DEV=false`; bench preview via `ACC=true` env —
+  demo playlist feeds it). The BOOT page comes from a synchronous ignition
+  read (`gpio_helper.ignition_on`) in the bridge's __init__, BEFORE QML
+  loads — car on boots to gauges, ACC boots to the media screen, correct
+  from the very first frame with zero flash either way (owner's calls
+  2026-08-10/11; a first-tick decision still flashed the gauges through the
+  500 ms fade). Until the pin is wired the read returns off, so an in-car
+  boot shows media <1 s until the first CAN frame flips it; at runtime CAN
+  stays in the OR as a safety net (broken/unwired ignition wire while
+  driving still forces gauges; it can never delay the media screen at
+  boot). In ACC:
+  - **No gamepad → fullscreen OEM-style now-playing** (`qml/MediaScreen.qml`,
+    fades over the carousel; the tell-tale row hides in ACC — owner's call —
+    and only the clock overlay stays on top):
+    art left (440px, placeholder disc without art), BLUETOOTH·device line,
+    title/artist/album, progress bar. Position extrapolates in the bridge's
+    tick from `track_position_mono` (stamped in `bt_media_helper` on AVRCP
+    position events; demo keeps it 0 = raw passthrough). The demo feed is
+    suppressed in production ACC so the screen shows the real BT state
+    ("waiting for phone" idle). New bridge props: `acc_mode, track_album,
+    track_status, bt_device, media_pos, track_duration_s`.
+  - **Gamepad plugged in → RetroArch.** The bridge polls pad presence at 1 Hz
+    (`decisions.gamepad_present`); pad present while in ACC exits the app
+    with code 42 (`decisions.EXIT_GAME`). The launcher — now the in-repo
+    `tools/pi/start-can-cluster.sh`, a loop installed by
+    `make_permanent.sh`/`setup_gamemode.sh` — runs
+    `retroarch --config tools/pi/retroarch.cfg` and relaunches the cluster
+    when it ends; a 1 Hz watcher kills RetroArch if the pad unplugs or can0
+    `rx_bytes` grows (car turned ON → gauges win). **Level-triggered
+    (owner's call 2026-08-10, was edge at first):** pad in = games, pad out
+    = media screen — quitting via the RetroArch menu with the pad still
+    plugged just relaunches RetroArch; unplugging or turning the car on is
+    the way back to the cluster.
+  - **Provisioned 2026-08-10** via `sudo tools/pi/setup_gamemode.sh` (apt
+    retroarch 1.14 + nestopia/snes9x/bsnes-mercury cores, `/home/lucas/roms`
+    — owned by lucas so plain scp works — saves/states on the FAT
+    `/boot/firmware/retroarch/` so they survive overlayroot, installs the
+    launcher). NOTE: `./deploy.sh` does NOT refresh the installed launcher
+    copy in /usr/local/bin — rerun setup_gamemode.sh (or `sudo install -m 755
+    tools/pi/start-can-cluster.sh /usr/local/bin/`) after changing it.
+  - **Verified live on the bench (2026-08-10):** RetroArch finds card1 +
+    the native 1920×720@60 mode by itself; handoff → RetroArch → unplug →
+    cluster loop ran end-to-end first with `tools/pi/virtual_pad.py` (uinput
+    bench tool — `sudo modprobe uinput joydev` first, presses buttons from
+    stdin; starting it = plugging a pad) and then with the owner's real pad,
+    a **ShanWan Twin USB Joystick** (`20bc:5500`, a twin-port adapter that
+    enumerates as TWO joysticks, js1+js2). Super Mario World runs. Traps
+    found: the Pi kernel ships joydev as a module nobody loads, so
+    `/dev/input/js*` doesn't exist for real pads — detection matches the
+    udev `by-id`/`by-path` `*-joystick` symlinks instead; and in the
+    launcher, `ls glob1 glob2` exits nonzero when ANY glob is unmatched
+    (read as "pad unplugged", killed RetroArch after 1 s) — pad_present()
+    uses `compgen -G` per pattern. Cover art on the media screen surfaced a
+    latent `_ArtFetcher` bug (session death left `_primed` set → iOS never
+    re-attached ImgHandle → art gone until restart); fixed by re-priming
+    after a failed fetch, verified fetching on every track change.
+  - Still pending: ignition-line wiring to input B (until then only CAN
+    proves the car on — gauges appear ~1 s after ECU boot), and RetroArch
+    audio out via the USB DAC / sharing with bluealsa-aplay (no DAC on the
+    Pi yet).
   (`DATAID_LAUNCH 0x0008` → `two_step`, `DATAID_FAN 0x004D` "ECU Eletro Fan" → `radiator_fan`).
   **Live-verified 2026-07-30:** the real ECU (ProductID 0x5020) broadcasts both — fan observed
   as 1 with ignition on, 0x0008/0x0048 present at 0. Pill-level check (fan pill actually lit)
   still pending owner eyes-on-screen.
 - **GPIO pin map is being discovered** by the owner via `./logs.sh gpio` (toggle a switch, see
   which GPIO logs `-> ON`). Known: `HIGH_BEAM=6, LEFT_INDICATOR=21, RIGHT_INDICATOR=16, CHOKE=13,
-  PARKING_BRAKE=5`; `B=20, D=19, E=26` still unknown. `PARKING_BRAKE` → BRAKE pill, `HIGH_BEAM` →
+  PARKING_BRAKE=5`; `D=19, E=26` still unknown; the old `B=20` was renamed `IGNITION` for the
+  ECU-line sense (see the ACC entry below — if the wire lands on D/E instead, rename that one). `PARKING_BRAKE` → BRAKE pill, `HIGH_BEAM` →
   HIGH pill, `CHOKE` → BOOSTER pill, indicators → ◄ ► arrows. **CHOKE is active-high** — it's in
   `gpio_helper.INVERTED`, so its reading is inverted vs. the active-low default of the other pins.
 - **Bluetooth audio + now-playing (stage 1, 2026-08-05 — code written, Pi NOT provisioned,

@@ -10,13 +10,33 @@ class Pin(Enum):
     RIGHT_INDICATOR = 16
     CHOKE = 13
     PARKING_BRAKE = 5
-    B = 20
+    # The ECU's 12V line sensed on the old input B: the Pi runs off ACC, so
+    # this is what says the car is ON (vs. ACC-only head-unit mode). If the
+    # wire lands on another input, rename that one instead (`./logs.sh gpio`).
+    IGNITION = 20
     D = 19
     E = 26
 
 # Switches read active-low (pull-up + switch to ground) by default. Pins listed
 # here are wired the opposite way and read active-high (inverted).
 INVERTED = {Pin.CHOKE}
+
+def ignition_on():
+    """One-shot synchronous ignition read, for the boot-page decision.
+
+    The bridge calls this before the first frame renders so an ACC boot
+    opens on the media screen and a car-on boot opens on the gauges — the
+    reader thread's first sample would land a tick too late. Returns False
+    when the pin is unwired (floating high + active-low) or off-Pi.
+    """
+    try:
+        GPIO.setwarnings(False)  # read_io may have set the pin up already
+        GPIO.setmode(GPIO.BCM)
+        GPIO.setup(Pin.IGNITION.value, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+        raw = bool(GPIO.input(Pin.IGNITION.value))
+        return raw if Pin.IGNITION in INVERTED else not raw
+    except Exception:
+        return False
 
 def read_io(state=None):
     if state is None:

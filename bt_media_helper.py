@@ -327,7 +327,14 @@ class _ArtFetcher:
                     pass
         except Exception as e:
             self._drop_session()
-            print("[bt] cover art fetch failed:", e, flush=True)
+            # iOS silently tears down idle BIP links ("Connection refused" on
+            # the next fetch) AND only attaches ImgHandle to track updates
+            # while the imaging session is connected — so a dead session must
+            # be re-primed or cover art stays gone for the rest of the run
+            self._primed = None
+            self._retry_at = time.monotonic() + 5.0
+            print("[bt] cover art fetch failed (will re-prime):", e,
+                  flush=True)
         return self._path
 
 
@@ -435,6 +442,10 @@ def read_bt_media(state):
         # atomically together with the cover art (see _TrackPresenter).
         if vals != last:
             _log_changes(last, vals)
+            if vals["track_position_s"] != last.get("track_position_s"):
+                # stamp the AVRCP position event so the media screen's
+                # progress bar can extrapolate between events while playing
+                state.track_position_mono = time.monotonic()
             last = vals
             for key, value in vals.items():
                 if key not in _TrackPresenter.HELD:

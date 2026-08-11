@@ -30,11 +30,13 @@ from PySide6.QtQml import qmlRegisterType
 from PySide6.QtQuick import QQuickView
 
 import dial_spec
-from decisions import (LAYOUT_NAMES, NO_CAN_DEMO_DELAY, RENDER_START_DELAY,
+from decisions import (EXIT_GAME, LAYOUT_NAMES, NO_CAN_DEMO_DELAY,
+                       RENDER_START_DELAY,
                        INTRO_PAUSE_MS, INTRO_SWEEP_MS, INTRO_GAUGE_HOLD_MS,
                        INTRO_DIAL_HOLD_MS, INTRO_RETURN_MS, MEDIA_ART_ICON,
-                       PILLS, BulbCheck, MediaToast, PeakTracker, clock_text,
-                       compute_pills, startup_index, wifi_connected)
+                       PILLS, BulbCheck, MediaToast, PeakTracker, acc_active,
+                       clock_text, compute_pills, gamepad_present,
+                       startup_index, wifi_connected)
 from map_geometry import StreetNamer
 from model import SensorState
 from demo import DemoFeed
@@ -43,10 +45,14 @@ from map_item import MapItem
 from ring_item import RingItem
 
 DEV = os.environ.get('DEV', 'true').lower() == 'true'
+# Bench preview of the ACC media screen (production enters it by itself when
+# the ignition sense + CAN both say the car is off — decisions.acc_active).
+ACC_FORCE = os.environ.get('ACC', '').lower() == 'true'
 
 WIFI_POLL_MS = 3000
 TICK_MS = 33            # ~30 Hz, matching the Kivy render loop
 STREET_EVERY = 15       # street-name lookup every N ticks (~2 Hz is plenty)
+PAD_EVERY = 30          # gamepad-presence poll every N ticks (~1 Hz)
 
 # QML-side intro sweep timing (ms), from the shared spec
 _INTRO_QML = {
@@ -91,6 +97,25 @@ class SensorBridge(QObject):
     track_artistChanged = Signal()
     track_artist = Property(str, lambda s: str(s._state.track_artist),
                             notify=track_artistChanged)
+    track_albumChanged = Signal()
+    track_album = Property(str, lambda s: str(s._state.track_album),
+                           notify=track_albumChanged)
+    track_statusChanged = Signal()
+    track_status = Property(str, lambda s: str(s._state.track_status),
+                            notify=track_statusChanged)
+    bt_deviceChanged = Signal()
+    bt_device = Property(str, lambda s: str(s._state.bt_device),
+                         notify=bt_deviceChanged)
+    # playback position (s), extrapolated between AVRCP events in tick()
+    media_posChanged = Signal()
+    media_pos = Property(float, lambda s: s._media_pos, notify=media_posChanged)
+    track_duration_sChanged = Signal()
+    track_duration_s = Property(float,
+                                lambda s: float(s._state.track_duration_s),
+                                notify=track_duration_sChanged)
+    # ACC head-unit mode: the car is off, the cluster is a media screen
+    acc_modeChanged = Signal()
+    acc_mode = Property(bool, lambda s: s._acc, notify=acc_modeChanged)
     track_art_pathChanged = Signal()
     track_art_path = Property(str, lambda s: str(s._state.track_art_path),
                               notify=track_art_pathChanged)
@@ -161,6 +186,25 @@ class SensorBridge(QObject):
         self._pill_active = {}
         self._pill_chase = False
         self._wifi = False
+        # the boot page is decided by a synchronous ignition read BEFORE the
+        # first frame renders: car on -> gauges, ACC -> media screen, always
+        # correct from frame one (with the pin unwired this reads off, so an
+        # in-car boot shows media <1s until the first CAN frame; at runtime
+        # CAN stays a safety net that can only ever force the gauges ON)
+        if ACC_FORCE:
+            self._acc = True
+        elif DEV:
+            self._acc = False
+        else:
+            try:
+                from gpio_helper import ignition_on
+                ign = ignition_on()
+            except Exception:
+                ign = False
+            state.io.ignition = ign   # seed so the first ticks agree
+            self._acc = not ign
+        self._media_pos = 0.0
+        self._pad_tick = 0
         self._peaks = PeakTracker()
         self._streets = StreetNamer()
         self._street_name = ""
@@ -191,6 +235,35 @@ class SensorBridge(QObject):
         now = time.monotonic()
         state = self._state
 
+        # ACC head-unit mode (production only — the bench keeps its demo;
+        # ACC=true previews). Decided from the very first tick so an ACC
+        # boot opens straight into the media screen with no gauge-intro
+        # flash; if the car is actually on, the ignition sense (instant,
+        # once wired) or the first CAN frame (<1s) flips it to the gauges.
+        self._acc = ACC_FORCE or (not DEV and acc_active(state))
+
+        # playback position for the media screen: extrapolate from the last
+        # AVRCP position event while playing (the demo re-writes the position
+        # every tick and keeps the stamp at 0, so it passes through raw)
+        pos = state.track_position_s
+        if state.track_status == "playing" and state.track_position_mono:
+            pos += now - state.track_position_mono
+        dur = state.track_duration_s
+        self._media_pos = min(pos, dur) if dur > 0 else pos
+
+        # gamepad handoff: pad present at ACC hands the display to the
+        # emulator via the launcher loop. Level-triggered (owner's call):
+        # pad in = games, pad out = media screen — so quitting RetroArch
+        # with the pad still plugged just relaunches it; unplugging (or the
+        # car turning ON, which ends ACC) is what brings the cluster back.
+        self._pad_tick += 1
+        if self._pad_tick >= PAD_EVERY:
+            self._pad_tick = 0
+            if self._acc and not DEV and gamepad_present():
+                print("[game] gamepad present in ACC -> emulator handoff",
+                      flush=True)
+                QGuiApplication.instance().exit(EXIT_GAME)
+
         if self._bulb is not None:
             frame = self._bulb.frame(now - self._boot_t0)
             if frame is None:         # one full cycle, then done
@@ -206,7 +279,10 @@ class SensorBridge(QObject):
             if self._flash_hold.sample(state.io.high_beam, now):
                 print("[gesture] flash+hold -> next layout", flush=True)
                 self.next_layout()
-            if state.since_can() > NO_CAN_DEMO_DELAY:
+            # in production ACC the demo must stay out: the media screen shows
+            # the real Bluetooth state, not the fake playlist / fake gauges
+            if (state.since_can() > NO_CAN_DEMO_DELAY
+                    and not (self._acc and not DEV)):
                 demo_t = self._demo.feed(state, now)
             else:
                 self._demo.reset(state)
@@ -241,8 +317,14 @@ class SensorBridge(QObject):
                         ("pill_active", self._pill_active),
                         ("track_title", str(state.track_title)),
                         ("track_artist", str(state.track_artist)),
+                        ("track_album", str(state.track_album)),
+                        ("track_status", str(state.track_status)),
                         ("track_art_path", str(state.track_art_path)),
+                        ("track_duration_s", float(state.track_duration_s)),
                         ("bt_connected", bool(state.bt_connected)),
+                        ("bt_device", str(state.bt_device)),
+                        ("media_pos", self._media_pos),
+                        ("acc_mode", self._acc),
                         ("toast_alpha", self._toast_alpha),
                         ("toast_line1", self._toast_line1),
                         ("toast_line2", self._toast_line2),
@@ -316,7 +398,11 @@ def create_app(state):
 
 
 def run_cluster(state):
-    """Run the cluster application against the provided sensor state."""
+    """Run the cluster application against the provided sensor state.
+
+    Returns the Qt exit code — decisions.EXIT_GAME asks the launcher loop
+    (tools/pi/start-can-cluster.sh) to run the emulator and come back.
+    """
     try:
         app, view, _bridge = create_app(state)
         # Ctrl-C: a KeyboardInterrupt raised inside a Qt-invoked Python slot
@@ -325,12 +411,13 @@ def run_cluster(state):
         # what gets the handler serviced.
         signal.signal(signal.SIGINT, lambda *_: app.quit())
         view.show()
-        app.exec()
+        return app.exec()
     except Exception:
         # full stack into the journal — it's the only diagnostic channel on
         # the headless Pi
         import traceback
         traceback.print_exc()
+        return 1
 
 
 if __name__ == "__main__":

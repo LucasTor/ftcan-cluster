@@ -20,6 +20,10 @@ class IoState:
     high_beam: bool = False
     choke: bool = False
     parking_brake: bool = False
+    # The ECU's 12 V supply sensed on a spare input (the Pi itself runs off
+    # ACC): live = the car is ON, show gauges; dead = ACC-only, the cluster
+    # drops into the media screen / game mode (see decisions.acc_active).
+    ignition: bool = False
 
     def update(self, values):
         """Merge a ``{pin_name: bool}`` mapping; unknown pins are ignored."""
@@ -73,6 +77,9 @@ class SensorState:
     track_album: str = ""
     track_status: str = ""         # "playing"/"paused"/"stopped" ("" = no player)
     track_position_s: float = 0.0  # last AVRCP position event — extrapolate while playing
+    track_position_mono: float = 0.0  # monotonic stamp of that event (0 = don't
+                                   # extrapolate; the demo writes fresh values
+                                   # every tick so it keeps this at 0)
     track_duration_s: float = 0.0
     track_art_path: str = ""       # local JPEG of the cover (AVRCP BIP; "" = none)
     # wheel speeds (km/h)

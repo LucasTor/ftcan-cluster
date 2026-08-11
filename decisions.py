@@ -33,6 +33,38 @@ FUEL_LOW_PCT = 15              # low-fuel tell-tale (0 = no sender)
 # After this many seconds with no CAN frame, run the animated demo loop so the
 # cluster shows live values on a bench / when not connected to the car.
 NO_CAN_DEMO_DELAY = 3.0
+
+# --- ACC mode (the Pi is powered from ACC; the ECU from the ignition line) ---
+# With the key at ACC only, the ECU is dead: no ignition sense, no CAN. The
+# cluster then turns into a head unit (the fullscreen media screen) or, if a
+# USB gamepad gets plugged in, hands the display to RetroArch (see
+# tools/pi/start-can-cluster.sh). The car being ON always wins instantly.
+
+
+def acc_active(state):
+    """True when the car is in ACC only (ignition line dead, CAN silent)."""
+    return not (state.io.ignition
+                or state.since_can() <= NO_CAN_DEMO_DELAY)
+
+
+# Process exit code that asks the launcher loop to run the emulator and
+# relaunch the cluster afterwards (any other code = normal systemd handling).
+# Keep in sync with tools/pi/start-can-cluster.sh.
+EXIT_GAME = 42
+
+
+def gamepad_present():
+    """True if a joystick/gamepad device is plugged in (Linux only).
+
+    Matched via the udev by-id/by-path symlinks (`...-event-joystick`) —
+    the Pi's Armbian kernel has no joydev module, so /dev/input/js* never
+    exists there (kept as a fallback for other kernels). Keep in sync with
+    pad_present() in tools/pi/start-can-cluster.sh.
+    """
+    import glob
+    return bool(glob.glob("/dev/input/by-id/*-joystick")
+                or glob.glob("/dev/input/by-path/*-joystick")
+                or glob.glob("/dev/input/js*"))
 # Start rendering live data once the gauges' startup sweep has finished.
 RENDER_START_DELAY = 5.0
 CHASE_HOLD = 1.6               # bulb check: seconds of everything-on after the chase

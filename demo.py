@@ -74,6 +74,7 @@ class DemoFeed:
         state.track_album = album
         state.track_status = "playing"
         state.track_position_s = t % TRACK_S
+        state.track_position_mono = 0.0  # fresh every tick — no extrapolation
         state.track_duration_s = TRACK_S
         state.track_art_path = ""  # demo has no cover; the placeholder shows
 
@@ -85,6 +86,7 @@ class DemoFeed:
         state.track_album = ""
         state.track_status = ""
         state.track_position_s = 0.0
+        state.track_position_mono = 0.0
         state.track_duration_s = 0.0
         state.track_art_path = ""
 
