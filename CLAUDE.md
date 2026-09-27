@@ -83,15 +83,16 @@ deploy.
 
 ## FTCAN 2.0 (the CAN side) — important
 
-- We currently read only the **simplified broadcast** (4 fixed frames `0x14080600..0x14080603`,
-  extended IDs) in `can_helper.py`. These carry TPS/MAP/temps/pressures/gear/lambda/RPM/oil-temp/
-  pit-limit/wheel-speeds. That's it.
+- `can_helper.py` reads the **real-time *tagged* broadcast** (every frame whose low byte is
+  `0xFF`, any sender; segmented FTCAN packets reassembled) and maps DataIDs via `MEASURE_MAP`,
+  plus the EGT-4 module's fixed simplified frame. The ECU's own simplified broadcast
+  (`0x14080600..`) is NOT used — it was absent from the 2026-09-25 key-on capture anyway.
 - The protocol spec (`Protocol_FTCAN20.pdf`, has a text layer — extract with PyMuPDF/`fitz`,
   `page.get_text()`; this copy's DataID table is longer than the older repo one, reaching
   `0x0290 Vehicle Speed`, brake temps, TPMS) also defines a **real-time *tagged* broadcast**
   (MessageID `0x_FF`, frame IDs like
   `0x140011FF`) where each measure is `MeasureID(2B)+Value(2B)`, `MeasureID = (DataID<<1)|statusbit`.
-  **We do NOT read this yet.** Fan, 2-step/launch, and ECU output states only live here.
+  Fan, 2-step/launch, and ECU output states only live here.
   - **2-step / launch:** `DataID 0x0007` "ECU Launch Mode" (nonzero = a launch mode armed), or
     `DataID 0x0048` "2 Step Signal" (Note 7 = 0:off/1:on).
   - **Radiator fan:** read via the dedicated `DataID 0x004D` "ECU Eletro Fan" measure (Note 7 =
@@ -117,21 +118,33 @@ deploy.
   (baked offline road data — the Pi has no internet). A satellite ground-texture layer
   (`ground_fx.py` + `map_texture.jpg`) was built and then removed at the owner's request
   (didn't like it); it's in this repo's session history if ever wanted again.
-- **Position source:** `gps_helper.read_gps` thread. With no USB GPS present it mock-drives a
-  real route across the region; when a NMEA module appears it hot-switches to
-  parsing checksum-validated `RMC` sentences. The owner's module is a **VK-162** (u-blox 7,
-  USB CDC, 9600 baud), found via `/dev/serial/by-id/*u-blox*` — NOT a bare ttyACM number.
+- **Position source:** `gps_helper.read_gps` thread, parsing checksum-validated `RMC`
+  sentences from the USB module. **There is NO mock position (removed 2026-08-13, owner's
+  call):** with no module or no fix the map sits still and `qml/MapLayout.qml` shows an
+  amber status banner ("NO GPS MODULE" / "WAITING FOR GPS FIX", from `decisions.gps_banner`
+  via `SensorState.gps_present`/`gps_has_fix` → bridge `gps_banner` prop); the bench clock
+  is blank too (mock used to feed system time). The owner's module is a **VK-162** (u-blox 7,
+  USB CDC, 9600 baud); its exact by-id path is the default (`gps_helper.GPS_DEFAULT_DEV`),
+  with the `/dev/serial/by-id/*u-blox*` glob as fallback — NOT a bare ttyACM number.
   (Verified on the Pi 2026-07-29: the CANable runs candleLight/gs_usb — `1d50:606f`, no CDC
   serial at all — so there is no tty conflict today, but identity-based discovery stays: it
-  is robust to any future device shuffle. `GPS_DEV` env overrides the path explicitly.) The owner's AliExpress listing (item 1629858367) names no
-  chipset, but its spec table (50 channels, -160/-146 dBm, 32 s cold start, "4800 or 9600
-  baud" output) fingerprints as **u-blox 6 generation** (NEO-6M class) — which accepts the
-  same UBX rate command and maxes out at exactly the 5 Hz we request. Handled: baud auto-detect (9600 → 4800 SiRF → 38400 →
-  115200; `GPS_BAUD` pins it) and 5 Hz fix-rate commands in all three dialects (u-blox UBX,
-  CASIC `$PCAS02`, MediaTek `$PMTK220`) at every port open — each chip ignores the dialects
-  it doesn't speak; SiRF stays at its default rate. If the module is a non-u-blox clone the
-  `by-id` glob may not match its USB strings — check `ls /dev/serial/by-id/` and set
-  `GPS_DEV` in the launcher if needed. Untested on the real module as of 2026-07-29. It writes `lat/lon/heading_deg/gps_speed_kmh`
+  is robust to any future device shuffle. `GPS_DEV` env overrides the path explicitly.)
+  **Real module verified live on the Pi 2026-08-12: a GENUINE u-blox 7** (USB `1546:01a7`,
+  `by-id` glob matched, baud autodetect locked 9600, UBX 5 Hz took effect — 15 RMC/3 s
+  counted; MON-VER reply: ROM CORE 1.00 (59842), HW 00070000, PROTVER 14.00,
+  GPS;SBAS;GLO;QZSS). The AliExpress listing's u-blox-6-class spec table was wrong.
+  Baud auto-detect (9600 → 4800 SiRF → 38400 → 115200; `GPS_BAUD` pins it) and the
+  three-dialect 5 Hz commands (UBX, CASIC `$PCAS02`, MediaTek `$PMTK220`) stay — cheap
+  insurance if the module is ever swapped. **First real fix 2026-08-13 (owner's window
+  sill): 5 sats, HDOP 2.25, alt 745 m, A-status consumed by the app — the whole chain
+  (discovery → autodetect → 5 Hz → parse → SensorState) verified end-to-end, no code
+  changes needed.** Deep indoors it never fixes (sats heard at 22–24 dBHz, needs ~28+);
+  on a window sill it fixes but only via the window's sky sector — the patch antenna's
+  top face must aim at that sector (a wrong tilt drops the solution to 0 sats). Cold
+  fix with sky view: ~30 s–2 min. Debug trick used: the app's reader wins every tty byte
+  (competing `cat` reads nothing) — `apt install strace` (tmpfs, evaporates on reboot) and
+  trace the reader with `-P /dev/ttyACM0 -e trace=read`, reassemble the 1-byte reads;
+  UBX polls can be written to the port from a shell while the app holds it. It writes `lat/lon/heading_deg/gps_speed_kmh`
   directly into `SensorState` fields (NOT via `state.update()` — that would stamp the CAN
   clock and kill no-CAN demo detection). The map HUD's speed is `wheel_speed_fl_kmh` (owner:
   wheel speed is the trusted source).
@@ -159,6 +172,93 @@ deploy.
 - 1920×720 is a non-CEA mode, so the KMS driver defaults to **full-range RGB** output —
   the near-black theme background renders correctly (no washed-grey limited-range issue).
 
+## Dual-display experiment (2026-08-11, RAN LIVE, then REVERTED — full recipe here)
+
+A second HDMI screen on the Pi rendering the map while the panel showed the gauges.
+**It works, with headroom**: panel 60 fps + second map ~30 fps, map redraw 1.7 + 2.0 ms/frame,
+python ~25% of one core, `QSG_RENDER_LOOP=basic` drives both windows from the GUI thread
+without issue. All code was reverted (this section is the surviving artifact); the Pi
+was cycled back to stock. Rebuild from these notes:
+
+- **The second screen:** iPistBit 7" 1024×600 IPS, **capacitive touch** (quick-start PDF
+  in `~/Downloads/S21841b9cfbdb43fcb224c62f6458313ek.pdf` on the Mac). HDMI in + a
+  Micro-USB that carries BOTH power and touch: powered from a charger it's display-only;
+  plugged into a Pi USB-A port (data cable!) it enumerates as a class-compliant USB HID
+  touchscreen, no drivers. Touch was never live-tested (the Micro-USB was never moved to
+  the Pi during the experiment). **Its EDID lies**: preferred mode 3440×1440, modes up to
+  4K, and NO 1024×600 — the panel's scaler downscales whatever you feed it (16:9 input =
+  ~4% horizontal stretch on the 17:10 panel). Native 1024×600 exists only if the kernel
+  forces it: append `video=HDMI-A-2:1024x600@60` to `/boot/firmware/cmdline.txt` (FAT →
+  persistent, NOT overlay-protected — this was the experiment's only persistent change,
+  reverted after) and reboot; the mode then appears at the END of
+  `/sys/class/drm/card1-HDMI-A-2/modes` and eglfs can select it.
+- **eglfs multi-screen (the hard-won part):** every connected connector becomes a QScreen
+  — no config needed for that. In `tools/pi/eglfs_kms.json` the connector names are
+  `HDMI1`/`HDMI2` (not HDMI-A-1); pin the second screen's mode there or Qt picks the
+  EDID-preferred 3440×1440: `{"device": "/dev/dri/card1", "outputs": [{"name": "HDMI1",
+  "mode": "1920x720"}, {"name": "HDMI2", "mode": "1024x600"}]}`. Screens form a
+  horizontal virtual desktop: HDMI1 at (0,0), HDMI2 at (1920,0). **THE TRAP: never
+  `showFullScreen()` a second GL window** — it re-resolves geometry to (0,0), lands on
+  the primary screen, and eglfs qFatals "EGLFS: OpenGL windows cannot be mixed with
+  others" (SIGABRT, service crash-loop). The working recipe, verified:
+  `view2.setScreen(screen); view2.setGeometry(screen.geometry()); view2.show()`.
+  One GL window per screen is the eglfs limit; windows cannot span or move after show.
+- **Implementation sketch (all in git history of nothing — it was reverted uncommitted;
+  ~80 lines):** (1) `DUAL_MAP` env in `cluster_qml.py`: forces `self._acc = False` (else
+  the car-off bench state puts the ACC media screen over the main window) and gates a
+  `_spawn_second_map(app, bridge, screen)` — a second `QQuickView`, 4x MSAA, SAME
+  `SensorBridge` instance as context property `sensors` (one bridge feeds N engines
+  fine), loading `qml/SecondMap.qml`; pick the panel screen as
+  `next(s for s in screens if s.geometry().height() == 720)` and give the other one to
+  the map. (2) `SecondMap.qml`: `Rectangle { color: Theme.bg }` + a 1920×720 Item
+  (MapLayout hard-codes its pixel geometry) `anchors.centerIn` + `scale:
+  Math.min(parent.width/1920, parent.height/720)` + `clip: true`, containing
+  `MapLayout {}` and a `Binding` of Theme.night to sensors.night (each engine has its
+  own Theme singleton). (3) An `[fps]` logger: connect each window's `frameSwapped` to a
+  counter, print per-screen fps every 5 s. (4) Tag `map_item.py`'s `[map]` redraw log
+  with `self.window().screen().name()` to tell the two MapItem instances apart.
+  (5) Launcher env: `DUAL_MAP=true` + `LAYOUT=street` (or `map`) picks the main-panel
+  layout. Two MapItems coexist safely — all their state is per-instance (each loads its
+  own RoadMap copy).
+- **Measured:** HDMI2 window swaps ~29–30 fps because the map only repaints on the 30 Hz
+  bridge tick — that's the data ceiling, not a GPU limit; HDMI1 held 60.0 solid.
+  **Surprise finding — CONFIRMED PRE-EXISTING on the stock build (2026-08-11):** the
+  main window's HIDDEN map slot (street layout active, carousel slot at y=-720,
+  `visible: false`) still runs `updatePaintNode` ~20×/s — verified twice: during the
+  experiment, and again on the fully reverted stock single-screen build (journal showed
+  `[map] redraw avg ~2ms over 600 frames` every ~30 s from boot, street layout up,
+  ACC media screen on top). The "off-screen slots stop rendering entirely" claim in the
+  QML section does NOT hold for scene-graph paint work: the GPS pose setters call
+  `self.update()` and Qt runs the paint node anyway (~2 ms × 20/s ≈ 4% of a core wasted
+  on the car today, always). **FIXED + DEPLOYED 2026-08-11** in `map_item.py` AND
+  `ring_item.py` (BigDial lives on both street and detail, so the hidden layout's ring
+  had the same leak): value/dim setters only call `update()` `if self.isVisible()`
+  (effective visibility, ancestor-aware), plus a repaint on re-show, so a layout
+  switched back to after driving shows the CURRENT pose, not the one from when it
+  was hidden. **The re-show hook was an `itemChange` override until 2026-09-26 —
+  DEAD CODE: PySide6 never dispatches `QQuickItem::itemChange` to Python (verified
+  on 6.7.3 and 6.11; `geometryChange` does dispatch), so the first frame after a
+  layout switch showed the ring/map as last painted. It is now
+  `self.visibleChanged.connect(...)` in `__init__` (`visibleChanged` reports
+  EFFECTIVE, ancestor-aware visibility).** Verified on the
+  Mac with a paint-counting harness (monkeypatched `updatePaintNode`, cycled layouts via
+  `bridge.next_layout()`): hidden steady-state = exactly 0 paints, visible ≈ 18/s, and
+  ~12 paints right after leaving the map are CORRECT (the 600 ms carousel slide-out —
+  the item really is on screen). On the Pi: `[map]` log silent on street/detail, present
+  on map.
+- **Touch, when we get to it:** add `"touchDevice": "/dev/input/eventN"` to the HDMI2
+  entry in `eglfs_kms.json` (resolve by identity at launcher start, not a bare eventN)
+  — without it Qt maps absolute-touch devices to the PRIMARY screen and second-screen
+  taps land on the cluster. Qt reads it via libinput (already installed); QML hit-testing
+  goes through item transforms, so handlers inside the scaled stage just work. At native
+  1024×600 touch maps 1:1 (no aspect skew).
+- **The RO-overlay experiment workflow (use it again):** with overlayroot active, scp
+  files to /tmp, `sudo install` them over `/home/lucas/can-cluster` + sed the launcher
+  in `/usr/local/bin`, `sudo systemctl restart can-cluster` — all of it lives in tmpfs,
+  a power cycle restores stock, the SD is never touched, no deploy.sh RW cycle. Caveats:
+  a reboot (e.g. for a cmdline change) wipes the staged files — re-push after; and
+  `journalctl`/`lsusb`/`/proc` reads need no sudo but `/proc/<pid>/environ` does.
+
 ## Layout switching on the car
 
 - **Flash-and-hold gesture** on the high-beam stalk cycles layouts: one short flash
@@ -172,8 +272,8 @@ deploy.
 ## In-flight / TODO
 
 - **Street name + GPS clock (2026-08-06, DEPLOYED same day —
-  eyes-on-screen pending; with no USB GPS plugged the car shows the MOCK drive's
-  street names and the Pi's stale clock, so plug the VK-162 for real data):** map layout shows the current road name bottom-left
+  eyes-on-screen pending; real GPS data verified flowing 2026-08-13, and with the
+  mock drive removed the clock/street name stay blank until a fix):** map layout shows the current road name bottom-left
   (under KM/H) and every layout gets a wall clock top-right (Main.qml overlay,
   right-aligned with the map compass below it). Pieces: `map_names.json` (separate
   name layer — the render bake strips names; baked by `tools/bake_map_names.py`,
@@ -182,8 +282,8 @@ deploy.
   sampled at ~2 Hz by the bridge), `decisions.clock_text` (UTC-3 hardcoded — RS
   has no DST since 2019) fed by new `SensorState.gps_time_utc/_mono` stamped from
   RMC time+date (A-status sentences only; the Pi has no RTC, GPS is the only true
-  time source — clock shows blank until first fix). The mock drive feeds system
-  time so the bench clock runs.
+  time source — clock shows blank until first fix, on the bench too now that the
+  mock drive is gone).
 - **Session peaks (2026-08-06, DEPLOYED same day):**
   `decisions.PeakTracker` (max rpm/boost/speed/EGT since power-on; demo feeds it
   on the bench but the first real CAN frame after a demo episode resets it) →
@@ -192,6 +292,71 @@ deploy.
   tile, which duplicated BOOST** (both bound `layout.boost`).
   The (700, 480) slot must STAY empty — it's clearance for the big RPM readout's
   right edge at 4-digit values (a tile there clips the readout).
+- **Ethanol % + ignition timing (2026-09-25/26):** `ethanol` (DataID `0x021C`,
+  %×0.1) read 0 because the ECU **did not broadcast it** — a 15 s unfiltered
+  capture (`ssh ... "python3 - 15" < tools/pi/can_snoop.py`, then
+  `decode_dump.py`) showed 52 DataIDs topping out at `0x01BF`. The spec only
+  added `0x021C` in rev 043 (2026-07-06, MeasureID "TBD"), and no FTManager
+  changelog through 5.70 mentions it (the full cumulative PowerFT changelog is
+  NOT on the web — it ships inside the FTManager NSIS installer,
+  `Updater/Notes_EN.htm`; `7zz x` the exe). **The owner updated the FT600's
+  firmware and the value appeared** — so it needs a 2026 firmware; keep that in
+  mind for any other "new" DataID. Same session: `ignition_deg` (DataID
+  `0x0047` "ECU Ignition Advance/Retard", °×0.1, 1 kHz; ECU sends 100 = 10.0°
+  at key-on) → **IGNITION tile on the detail grid.** The grid was then
+  reordered to the owner's spec (2026-09-26): row 1 SPEED (wheel FL) / BOOST /
+  LAMBDA / INTAKE TEMP; row 2 OIL PRESS / FUEL PRESS / ETHANOL / BATTERY; row 3
+  (empty) / ENGINE TEMP / IGNITION / PEAKS. **TPS and FUEL LEVEL tiles are gone**
+  (fuel stays on the street micro-grid); (700, 480) still stays empty. Demo
+  feeds a timing curve too (and battery / fuel pressure / ethanol now).
+- **Pre-drive review 2026-09-26 (6 parallel review agents over the whole repo;
+  everything below ships together with the ignition tile):**
+  - **CAN dropout policy** (`decisions.acc_active/can_stale/demo_allowed`):
+    once CAN has been seen this boot, silence >3 s is a *dropout* — the
+    engine readouts blank (StatTiles show "—", bridge mirrors CAN floats at
+    their defaults via `_CAN_FLOATS`, gear "N", engine-derived pills off, no
+    lambda verdict) and the gauges stay up; ACC/media only after
+    `CAN_LOSS_GRACE` = 10 s (so the media screen appears 10 s after engine-off
+    at ACC — owner not yet asked about that number). Before: a >3 s CANable flap
+    dropped the driving dash into the media screen. **The demo drive is gated
+    on "CAN never seen this boot AND ignition line off"** — it used to start on
+    the car after any 3 s CAN loss once the ignition pin is wired. Bench
+    behaviour (no CAN ever) is unchanged. The street micro-grid shows zeros
+    while stale (only the tiles have the "—" treatment).
+  - **Lambda:** one verdict `decisions.lambda_state` (""/lean/rich/hi) feeds
+    the pill, the LEAN alarm, the street card and the detail tile. Lean needs
+    rpm > 500 AND `tps > LEAN_MIN_TPS` (5 %): the ECU cuts fuel on overrun, so
+    every lift-off pegged λ lean and blinked the red pill. **"HI"** is shown
+    (owner's call) when the wideband streams 9.999 (raw 9999 = cold/absent
+    sensor, i.e. at every key-on) — it used to render a red "10.00" on the
+    detail tile. Readout colour thresholds live in `decisions.THRESHOLDS`
+    (bridge `sensors.thr`), so the tiles can't disagree with the tell-tales
+    (they did: pill at >100 °C, tile red at >104).
+  - **Gesture bounce:** `gesture.py` rejects pulses <60 ms and gaps <120 ms
+    (a stalk contact bounce at the start of a normal high-beam pull could
+    fire the layout switch). Scenario-tested; the flash+hold still fires.
+  - **Reader-thread resilience:** `read_io` retries forever (was: one
+    exception = tell-tales frozen till reboot) and shares a lock with
+    `ignition_on()` (its re-`setup()` could make the poller's `input()` raise
+    mid-reclaim); `read_bt_media` wraps the parse/presenter in try/except (any
+    odd BlueZ reply shape killed it → media screen frozen); GPS clears
+    present/fix flags in the `except` (was: 3 s of stale "fix", no banner)
+    and only sets `gps_has_fix` after a good parse; CAN decoder guards DLC<3
+    segment-0 frames and drops a packet whose segment index skips (a lost
+    segment used to decode garbage into rpm/gear); unmapped gear → "-".
+  - **UI:** MediaToast is now a slim 40 px strip along the bottom edge
+    (bottom-left on street, x=352 on detail to clear the dial band — it used to
+    cover the street LAMBDA digits and the detail shift LEDs for 7 s per
+    track); StatTile bars empty under "—"; BigDial needle clamped to
+    redline; compass never "N 360°"; NowPlaying moved down 12 px (wifi
+    glyph overlap); hidden-layout timers/strobes stop (`running: visible`);
+    IGNITION shows whole degrees (1 kHz feed churned the tenths).
+  - Open design questions from the review, NOT changed: `EGT_HOT_C` = 750 °C
+    will blink the EGT pill on every pull if the EGT-4 probes are pre-turbine
+    (800–950 °C is normal there) — confirm probe location; the map HUD speed
+    is intentionally Compagnon Light.
+  - Verification harnesses live in the session scratchpad only
+    (`t_verify_backend.py`, `t_readers.py`, `verify_capture.py`).
 - **Odometer (owner wants the FT ECU's "Hodômetro" exclusively — no ESP32
   accumulator):** the rev-043 spec table (0x0000–0x02DF, fully extracted
   2026-08-06) lists NO odometer measure, **but the real ECU broadcasts an
@@ -281,8 +446,9 @@ deploy.
     after a failed fetch, verified fetching on every track change.
   - Still pending: ignition-line wiring to input B (until then only CAN
     proves the car on — gauges appear ~1 s after ECU boot), and RetroArch
-    audio out via the USB DAC / sharing with bluealsa-aplay (no DAC on the
-    Pi yet).
+    audio out via the USB DAC / sharing with bluealsa-aplay (the DAC is on
+    the Pi and working for BT audio since 2026-08-12 — the open question is
+    only RetroArch's ALSA config and device sharing with bluealsa-aplay).
   (`DATAID_LAUNCH 0x0008` → `two_step`, `DATAID_FAN 0x004D` "ECU Eletro Fan" → `radiator_fan`).
   **Live-verified 2026-07-30:** the real ECU (ProductID 0x5020) broadcasts both — fan observed
   as 1 with ignition on, 0x0008/0x0048 present at 0. Pill-level check (fan pill actually lit)
@@ -310,14 +476,18 @@ deploy.
   any USB-Audio card, then `default`/HDMI; `plughw:` so ALSA converts 44.1 kHz A2DP to the
   DAC's 48 kHz; unmutes/maxes the card's mixer every start (overlayroot forgets ALSA state).
   Test with `tools/pi/bt_audio_out.sh --resolve`; force a PCM via the unit's
-  `BT_ALSA_DEV` env (`setup_bluetooth.sh [pcm]` bakes it). **The routing is code-only so
-  far — the Pi's unit still says `--pcm=default`: rerun `sudo tools/setup_bluetooth.sh` in
-  a `--rw` window to rewrite it (dongle not required to be present; it falls back to
-  `default` until one appears at a boot).** 2026-08-08 attempt stalled physically: the
-  GHW-123P was put in the Pi's USB-C port, which is power/gadget only — never a host port;
-  a DAC must go in a USB-A port. The owner ordered a USB-A dongle (arriving ~2026-08-09);
-  its product string will differ from GHW-123P, which is fine — the resolver's any-USB-Audio
-  fallback catches it (or add its string to `BT_DAC_MATCH`). (Pi 5 has no analog jack,
+  `BT_ALSA_DEV` env (`setup_bluetooth.sh [pcm]` bakes it). **DAC audio is DONE — provisioned
+  AND sound-verified by the owner 2026-08-12.** The car's DAC is a USB-A C-Media adapter
+  (USB ID `0d8c:0014`, `/proc/asound/cards` header "USB-Audio - USB Audio Device", card ID
+  `Device`); it is the resolver's `BT_DAC_MATCH` default (`USB Audio Device` — the earlier
+  USB-C "GHW-123P" was dropped: 2026-08-08 showed it could only reach the Pi's USB-C port,
+  which is power/gadget only, never a host port). `sudo tools/setup_bluetooth.sh` was rerun
+  in a `--rw` window 2026-08-12, so `bluealsa-aplay.service` now execs
+  `tools/pi/bt_audio_out.sh` (no more hardcoded `--pcm=default`); cold boot into read-only
+  logs `bt-audio: output PCM is plughw:CARD=Device,DEV=0` and the owner confirmed audio
+  plays out of the dongle. NOTE: like the game-mode launcher, the unit points at the repo
+  copy of `bt_audio_out.sh` — plain `./deploy.sh` refreshes it (it lives in
+  `/home/lucas/can-cluster`), no reprovisioning needed for script changes. (Pi 5 has no analog jack,
   hence the USB dongle.) **Cover art: WORKING (verified on the car with the owner's
   iPhone 2026-08-06). PERMANENT since 2026-08-06: `tools/pi/make_permanent.sh` was
   executed on the real disk (docs/permanent-deploy.md is the runbook) — phone paired

@@ -71,7 +71,7 @@ Item {
         color: Theme.gaugeShiftFlash
         opacity: 0
         SequentialAnimation on opacity {
-            running: gauge.shift
+            running: gauge.shift && gauge.visible   // not while the slot is hidden
             loops: Animation.Infinite
             // when shift drops mid-strobe the animation halts wherever it is —
             // clear the wash or it stays stuck on the bright phase

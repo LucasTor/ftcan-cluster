@@ -45,6 +45,7 @@ class RingItem(QQuickItem):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.visibleChanged.connect(self._on_visible_changed)
         self.setFlag(QQuickItem.ItemHasContents, True)
         self._rpm = 0.0
         self._dim = 0.0
@@ -69,7 +70,8 @@ class RingItem(QQuickItem):
             return
         self._rpm = v
         self.rpmChanged.emit()
-        self.update()
+        if self.isVisible():
+            self.update()
 
     rpm = Property(float, _get_rpm, _set_rpm, notify=rpmChanged)
 
@@ -80,9 +82,21 @@ class RingItem(QQuickItem):
         if v != self._dim:
             self._dim = float(v)
             self.dimChanged.emit()
-            self.update()
+            if self.isVisible():
+                self.update()
 
     dim = Property(float, _get_dim, _set_dim, notify=dimChanged)
+
+    # same hidden-slot rule as MapItem: never dirty while invisible (the
+    # carousel's visible:false doesn't stop updatePaintNode), repaint the
+    # latest value on re-show
+    def _on_visible_changed(self):
+        # visibleChanged reports EFFECTIVE visibility (ancestor-aware):
+        # repaint what accumulated while the carousel slot was hidden.
+        # (An itemChange() override would be the C++ way, but PySide6
+        # never dispatches it to Python — verified on 6.7.3 and 6.11.)
+        if self.isVisible():
+            self.update()
 
     def updatePaintNode(self, node, _data):
         if node is None:

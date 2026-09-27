@@ -77,7 +77,7 @@ start_cluster_qml.py  Production entry point — spawns the reader threads, runs
 model.py              SensorState / IoState — the thread-safe shared data model
 can_helper.py         read_can(): decode the FTCAN 2.0 tagged real-time broadcast into SensorState
 gpio_helper.py        read_io(): read GPIO pins into SensorState.io (+ change-logging)
-gps_helper.py         read_gps(): NMEA position feed for the map layout (mock drive without GPS)
+gps_helper.py         read_gps(): NMEA position feed for the map layout (no module / no fix -> status banner)
 bt_media_helper.py    Bluetooth now-playing metadata + cover art (iPhone A2DP/AVRCP)
 demo.py               DemoFeed: the drive simulation used by no-CAN demo mode
 decisions.py          UI-free decision logic: tell-tales, alarms, thresholds, bulb check

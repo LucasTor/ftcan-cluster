@@ -55,12 +55,17 @@ class SensorState:
     fuel_level: float = 0.0      # %
     odometer_km: float = 0.0     # total distance from the ESP32 sender (0 = absent)
     ethanol: float = 0.0         # flex-fuel ethanol content (%) from the FuelTech flex sensor
+    ignition_deg: float = 0.0    # ignition timing (° BTDC; negative = retard)
     # exhaust gas temperature, per cylinder (°C) — fed by the EGT-4 CAN module
     egt1: float = 0.0
     egt2: float = 0.0
     egt3: float = 0.0
     egt4: float = 0.0
-    # GPS position (USB GPS module; mocked by gps_helper until it arrives)
+    # GPS position (USB GPS module — the VK-162 u-blox 7 dongle; no mock:
+    # without a module/fix the fields hold their defaults and the map layout
+    # shows a status banner from the two flags below)
+    gps_present: bool = False    # the USB module is plugged in
+    gps_has_fix: bool = False    # last RMC was A-status (valid position)
     lat: float = 0.0             # WGS84 decimal degrees (0 = no fix yet)
     lon: float = 0.0
     heading_deg: float = 0.0     # course over ground, ° clockwise from true north
@@ -109,6 +114,10 @@ class SensorState:
                 if attr in _SCALAR_FIELDS:
                     setattr(self, attr, value)
         self._last_can = time.monotonic()
+
+    def can_seen(self):
+        """True once any CAN frame has arrived this boot."""
+        return bool(self._last_can)
 
     def since_can(self):
         """Seconds since the last CAN frame (``inf`` if none received yet)."""

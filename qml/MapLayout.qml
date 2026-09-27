@@ -116,12 +116,37 @@ Item {
             const hdg = ((sensors.heading_deg % 360) + 360) % 360
             const card = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][
                 Math.floor(((hdg + 22.5) % 360) / 45)]
-            return card + " " + ("00" + Math.round(hdg)).slice(-3) + "°"
+            return card + " " + ("00" + (Math.round(hdg) % 360)).slice(-3) + "°"
         }
         font.family: Theme.fontMono
         font.pixelSize: 26
         color: Theme.labelAccent
     }
+    // GPS status banner: no module / no fix yet (there is no mock position —
+    // the map sits still until a real fix arrives, and this pill says why).
+    // Amber like the tell-tales, undimmed at night for the same reason.
+    Rectangle {
+        visible: sensors.gps_banner !== ""
+        anchors.horizontalCenter: parent.horizontalCenter
+        y: 356
+        width: gpsBannerText.implicitWidth + 56
+        height: 46
+        radius: height / 2
+        color: Qt.rgba(0, 0, 0, 0.72)
+        border.color: Theme.ttAmber
+        border.width: 1
+        Text {
+            id: gpsBannerText
+            anchors.centerIn: parent
+            anchors.horizontalCenterOffset: 2  // optically re-centre (tracking)
+            text: sensors.gps_banner
+            font.family: Theme.fontMono
+            font.pixelSize: 22
+            font.letterSpacing: 4
+            color: Theme.ttAmber
+        }
+    }
+
     // now playing (top-left, inside the horizon fog band)
     NowPlaying {}
 }

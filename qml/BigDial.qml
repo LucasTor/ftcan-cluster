@@ -58,7 +58,10 @@ Item {
     // black needle with a white edge, pointing at the current RPM
     Item {
         anchors.fill: parent
-        rotation: dial.start + (dial.disp / dial.maxValue) * dial.sweep
+        // clamped: a spike past redline must not swing the needle into
+        // the gap under the hub (the ring already saturates)
+        rotation: dial.start + (Math.max(0, Math.min(dial.disp, dial.maxValue))
+                                / dial.maxValue) * dial.sweep
         Rectangle {
             anchors.horizontalCenter: parent.horizontalCenter
             y: dial.height / 2 - (dial.outer - 2)

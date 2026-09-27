@@ -5,10 +5,11 @@
 #
 # Output pick order:
 #   1. $BT_ALSA_DEV if set (unit Environment= / manual override) — used verbatim
-#   2. the car's USB DAC dongle ("GHW-123P", USB ID 0020:0b21, class-compliant
-#      2ch 48 kHz — verified on the Mac 2026-08-08), matched in
-#      /proc/asound/cards by product string — never by card number, which
-#      shuffles as the vc4 HDMI cards enumerate
+#   2. the car's USB DAC dongle, matched in /proc/asound/cards by product
+#      string — never by card number, which shuffles as the vc4 HDMI cards
+#      enumerate. The installed USB-A dongle (verified on the Pi 2026-08-12) is
+#      a C-Media adapter, USB ID 0d8c:0014, header "USB-Audio - USB Audio
+#      Device".
 #   3. any other USB-Audio card (a replacement DAC just works)
 #   4. "default" (bare Pi 5: HDMI)
 # plughw:, not hw:, so ALSA converts rate/format (A2DP streams 44.1 kHz, the
@@ -18,7 +19,7 @@
 # Test on the Pi:  tools/pi/bt_audio_out.sh --resolve   (prints the PCM, exits)
 set -u
 
-MATCH="${BT_DAC_MATCH:-GHW-123P}"
+MATCH="${BT_DAC_MATCH:-USB Audio Device}"
 CARDS="${BT_PROC_CARDS:-/proc/asound/cards}"   # overridable for bench tests
 
 find_card() {   # $1: regex to match a card header line; prints the card ID

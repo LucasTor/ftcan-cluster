@@ -21,10 +21,11 @@ import sys
 # signals are identified. MeasureID = (DataID << 1) | status_bit.
 NAMES = {
     0x0001: "TPS", 0x0002: "MAP", 0x0003: "AirTemp", 0x0004: "EngineTemp",
-    0x0005: "OilPress", 0x0006: "WaterPress", 0x0007: "LaunchMode/2step",
-    0x0008: "Battery", 0x000A: "TractionSpeed", 0x000C: "WheelSpd_LF",
+    0x0005: "OilPress", 0x0006: "FuelPress", 0x0007: "WaterPress",
+    0x0008: "LaunchMode/2step", 0x0009: "Battery", 0x000A: "TractionSpeed", 0x000C: "WheelSpd_LF",
     0x000D: "WheelSpd_RF", 0x000E: "WheelSpd_LR", 0x000F: "WheelSpd_RR",
-    0x0010: "DriveshaftRPM", 0x0011: "Gear", 0x0042: "RPM", 0x0048: "2StepSignal",
+    0x0010: "DriveshaftRPM", 0x0011: "Gear", 0x0042: "RPM", 0x0047: "IgnTiming",
+    0x0048: "2StepSignal",
     0x004D: "EletroFan",
     0x021C: "Ethanol%",   # Fuel Ethanol Percentage (% x0.1), FTCAN rev 043 / 2026
 }

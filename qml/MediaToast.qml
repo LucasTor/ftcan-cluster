@@ -1,36 +1,41 @@
 import QtQuick
 
-// Transient now-playing / phone-connected toast, bottom-centre of every
-// layout. The envelope (fade in / hold / fade out) and the two lines are
-// computed Python-side by decisions.MediaToast; this only renders
-// sensors.toast_*. Hidden on the map layout (it has its own persistent
-// NowPlaying — showing both would double the same song). The art square is a
-// placeholder disc until AVRCP cover art lands (BlueZ >= 5.79, stage 2).
+// Transient now-playing / phone-connected toast: a slim strip along the bottom
+// edge, bottom-left, below everything else on the street and detail layouts
+// (the street centre column and the detail shift LEDs run to y≈670, the
+// detail dial's band to y≈676 for x<340). The envelope (fade in / hold /
+// fade out) and the two lines are computed Python-side by
+// decisions.MediaToast; this only renders sensors.toast_*. Hidden on the map
+// layout (it has its own persistent NowPlaying) and in ACC mode (the media
+// screen already shows the same track fullscreen).
 Rectangle {
     id: toast
-    readonly property real textW: Math.min(560, Math.max(l1.implicitWidth,
-                                                         l2.implicitWidth))
-    width: 16 + 60 + 16 + textW + 20
-    height: 84
-    radius: 14
-    anchors.horizontalCenter: parent.horizontalCenter
+    readonly property bool hasL2: sensors.toast_line2 !== ""
+    // natural text widths via TextMetrics (implicitWidth of an eliding Text
+    // depends on its width -> binding loop)
+    TextMetrics { id: m1; font: l1.font; text: sensors.toast_line1 }
+    TextMetrics { id: m2; font: l2.font; text: sensors.toast_line2 }
+    readonly property real w1: Math.min(360, Math.ceil(m1.advanceWidth))
+    readonly property real w2: hasL2 ? Math.min(260, Math.ceil(m2.advanceWidth)) + 26 : 0
+    width: 12 + 32 + 12 + w1 + w2 + 16
+    height: 40
+    radius: 10
+    x: sensors.active_layout === 1 ? 352 : 24   // detail: clear of the dial's band
     anchors.bottom: parent.bottom
-    anchors.bottomMargin: 16
+    anchors.bottomMargin: 4
     color: Qt.rgba(0.016, 0.024, 0.04, 0.94)
     border.width: 1
     border.color: Theme.hairline
-    // hidden on the map (its NowPlaying) and in ACC mode (the media screen
-    // already shows the same track fullscreen)
     opacity: sensors.toast_alpha
              * (sensors.active_layout === 2 || sensors.acc_mode ? 0 : 1)
     visible: opacity > 0.01
 
     Rectangle {   // album art (real cover when fetched, placeholder disc else)
-        x: 16
+        x: 12
         anchors.verticalCenter: parent.verticalCenter
-        width: 60
-        height: 60
-        radius: 8
+        width: 32
+        height: 32
+        radius: 6
         color: Qt.rgba(1, 1, 1, 0.05)
         border.width: 1
         border.color: Theme.hairline
@@ -59,29 +64,40 @@ Rectangle {
             visible: opacity > 0.01
             text: String.fromCodePoint(sensors.media_art_icon)
             font.family: Theme.fontIcons
-            font.pixelSize: 34
+            font.pixelSize: 20
             color: Theme.labelDim
         }
     }
     Text {
         id: l1
-        x: 92; y: 12
-        width: toast.textW
+        x: 56
+        anchors.verticalCenter: parent.verticalCenter
+        width: toast.w1
         elide: Text.ElideRight
         text: sensors.toast_line1
         font.family: Theme.fontMain
         font.bold: true
-        font.pixelSize: 26
+        font.pixelSize: 21
         color: Theme.value
+    }
+    Text {   // separator dot
+        x: 56 + toast.w1 + 8
+        anchors.verticalCenter: parent.verticalCenter
+        visible: toast.hasL2
+        text: "·"
+        font.family: Theme.fontMono
+        font.pixelSize: 17
+        color: Theme.labelDim
     }
     Text {
         id: l2
-        x: 92; y: 47
-        width: toast.textW
+        x: 56 + toast.w1 + 26
+        anchors.verticalCenter: parent.verticalCenter
+        width: toast.w2 - 26
         elide: Text.ElideRight
         text: sensors.toast_line2
         font.family: Theme.fontMono
-        font.pixelSize: 17
+        font.pixelSize: 16
         color: Theme.labelAccent
     }
 }

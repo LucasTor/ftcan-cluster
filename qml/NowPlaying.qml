@@ -13,7 +13,7 @@ Item {
     readonly property real textW: Math.min(500, Math.max(t1.implicitWidth,
                                                          t2.implicitWidth))
     x: 48
-    y: 52
+    y: 64   // clear of the wifi tell-tale above
     width: 72 + 18 + textW
     height: 72
     opacity: active ? 1 : 0

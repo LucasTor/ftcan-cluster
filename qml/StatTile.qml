@@ -14,10 +14,14 @@ Rectangle {
     property var warnFn: null          // v => bool, or null
     property color warnColor: tileValueCol
     property real value: 0
+    property string override: ""     // shown instead of the number (e.g. "HI")
 
     readonly property color tileValueCol: Theme.d(Qt.rgba(0.97, 0.98, 1.0, 1.0))
-    readonly property bool warn: warnFn !== null && sensors.live && warnFn(value)
-    readonly property real frac: vmax > vmin
+    // "—" during the boot intro and while CAN is stale (a dropout must not
+    // show zeros as if they were readings, nor light warnings on them)
+    readonly property bool showing: sensors.live && !sensors.can_stale
+    readonly property bool warn: warnFn !== null && showing && warnFn(value)
+    readonly property real frac: showing && override === "" && vmax > vmin
         ? Math.max(0, Math.min(1, (value - vmin) / (vmax - vmin))) : 0
 
     width: 282
@@ -52,7 +56,8 @@ Rectangle {
             text: tile.unit
             font.family: Theme.fontMain; font.weight: Theme.weightMain
             font.pixelSize: 13
-            color: Theme.d(Qt.rgba(0.62, 0.78, 0.85, 0.85))
+            // same near-white as min/max: legible over the cyan fill too
+            color: Theme.d(Qt.rgba(0.90, 0.93, 0.96, 0.95))
         }
         Text {
             anchors.right: parent.right; anchors.rightMargin: 8
@@ -76,7 +81,8 @@ Rectangle {
     Text {   // big value (fills the middle above the bar; box centre at 83px)
         anchors.horizontalCenter: parent.horizontalCenter
         y: 83 - height / 2
-        text: sensors.live ? tile.prefix + tile.value.toFixed(tile.decimals) : "—"
+        text: !tile.showing ? "—" : tile.override !== "" ? tile.override
+            : tile.prefix + tile.value.toFixed(tile.decimals)
         font.family: Theme.fontBold
         font.bold: true
         font.pixelSize: 78

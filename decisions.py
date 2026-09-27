@@ -25,14 +25,36 @@ ALARM_EGT_C = 750              # any cylinder EGT above this is too hot
 EGT_HOT_C = ALARM_EGT_C        # hottest-cylinder EGT tell-tale
 LAMBDA_LEAN = ALARM_LEAN_LAMBDA  # lambda above this = lean (red)
 LAMBDA_RICH = 0.75             # lambda below this = over-rich (amber)
+LAMBDA_HI = 9.99               # the wideband streams 9.999 (raw 9999) with a
+                               # cold or absent sensor: readouts show "HI"
 TEMP_WARN_C = 100              # coolant tell-tale (below the alarm threshold)
 OIL_WARN_BAR = 0.8             # genuine loss of oil pressure (0 = no sender)
 FUEL_LOW_PCT = 15              # low-fuel tell-tale (0 = no sender)
+IAT_WARN_C = 58                # intake-air readout turns amber
+BOOST_WARN_BAR = 1.32          # boost readout turns red
+BATT_LOW_V = 11.5              # battery readout turns red
+# With the throttle shut the ECU cuts fuel on overrun and lambda pegs lean
+# by design (every lift-off), so "lean" only means something with the
+# throttle open.
+LEAN_MIN_TPS = 5.0             # % TPS above which a lean reading is a warning
+# Readout colour thresholds, mirrored to QML as `sensors.thr` so the tiles
+# and the tell-tales can never disagree.
+THRESHOLDS = {
+    "temp_warn": TEMP_WARN_C, "iat_warn": IAT_WARN_C,
+    "boost_warn": BOOST_WARN_BAR, "batt_low": BATT_LOW_V,
+    "egt_hot": EGT_HOT_C,
+}
 
 # --- timing ---
 # After this many seconds with no CAN frame, run the animated demo loop so the
 # cluster shows live values on a bench / when not connected to the car.
 NO_CAN_DEMO_DELAY = 3.0
+# Once CAN has been seen this boot, a silence shorter than this is a dropout
+# (CANable USB flap, seen live 2026-08-09), not the car turning off: the
+# gauges stay up with the engine readouts blanked (see can_stale) instead
+# of the dash falling into the media screen mid-drive. Cost: the media
+# screen appears this long after the engine is switched off at ACC.
+CAN_LOSS_GRACE = 10.0
 
 # --- ACC mode (the Pi is powered from ACC; the ECU from the ignition line) ---
 # With the key at ACC only, the ECU is dead: no ignition sense, no CAN. The
@@ -43,8 +65,39 @@ NO_CAN_DEMO_DELAY = 3.0
 
 def acc_active(state):
     """True when the car is in ACC only (ignition line dead, CAN silent)."""
-    return not (state.io.ignition
-                or state.since_can() <= NO_CAN_DEMO_DELAY)
+    if state.io.ignition:
+        return False
+    grace = CAN_LOSS_GRACE if state.can_seen() else NO_CAN_DEMO_DELAY
+    return state.since_can() > grace
+
+
+def can_stale(state):
+    """CAN was live this boot but has gone quiet: the engine readouts are
+    blanked to their defaults (a frozen rpm would pass for data) until
+    frames return."""
+    return state.can_seen() and state.since_can() > NO_CAN_DEMO_DELAY
+
+
+def demo_allowed(state):
+    """The no-CAN demo drive only ever belongs on a bench: never once real
+    CAN has been seen this boot, never with the ignition line live."""
+    return not state.can_seen() and not state.io.ignition
+
+
+def lambda_state(state):
+    """'' / 'lean' / 'rich' / 'hi': the one mixture verdict every readout
+    follows ('hi' = sensor not reading; never a warning)."""
+    if can_stale(state):
+        return ""
+    if state.lambda_afr >= LAMBDA_HI:
+        return "hi"
+    if state.rpm <= MIN_RUNNING_RPM:
+        return ""
+    if state.lambda_afr > LAMBDA_LEAN:
+        return "lean" if state.tps > LEAN_MIN_TPS else ""
+    if state.lambda_afr < LAMBDA_RICH:
+        return "rich"
+    return ""
 
 
 # Process exit code that asks the launcher loop to run the emulator and
@@ -122,6 +175,19 @@ def clock_text(state, now_mono):
     return f"{m // 60:02d}:{m % 60:02d}"
 
 
+# --- GPS status banner (map layout) ---
+# There is no mock position (removed 2026-08-13): with no module or no fix
+# the map sits still, and this banner says why. "" = fix good, no banner.
+
+
+def gps_banner(state):
+    if not state.gps_present:
+        return "NO GPS MODULE"
+    if not state.gps_has_fix:
+        return "WAITING FOR GPS FIX"
+    return ""
+
+
 # --- layouts ---
 LAYOUT_NAMES = ["street", "detail", "map"]
 STARTUP_LAYOUT = os.environ.get("LAYOUT", "street")
@@ -172,26 +238,22 @@ def compute_pills(state):
     substantiate.
     """
     io = state.io
-    lam = False
-    if state.rpm > MIN_RUNNING_RPM:
-        if state.lambda_afr > LAMBDA_LEAN:
-            lam = "red"
-        elif state.lambda_afr < LAMBDA_RICH:
-            lam = "amber"
+    engine = not can_stale(state)   # frozen CAN values must not light anything
+    lam = {"lean": "red", "rich": "amber"}.get(lambda_state(state), False)
     return {
         "left":  io.left_indicator,
         "right": io.right_indicator,
         "high":  io.high_beam,
         "booster": io.choke,  # booster arm switch on the old choke lever
-        "temp":  state.engine_temp > TEMP_WARN_C,
-        "egt":   max(state.egt1, state.egt2, state.egt3, state.egt4) > EGT_HOT_C,
+        "temp":  engine and state.engine_temp > TEMP_WARN_C,
+        "egt":   engine and max(state.egt1, state.egt2, state.egt3, state.egt4) > EGT_HOT_C,
         "lambda": lam,
         # genuine loss of oil pressure only (avoid false alarms at rest)
-        "oil":   state.rpm > MIN_RUNNING_RPM
+        "oil":   engine and state.rpm > MIN_RUNNING_RPM
                  and 0 < state.oil_pressure_bar < OIL_WARN_BAR,
-        "fuel":  0 < state.fuel_level < FUEL_LOW_PCT,
-        "fan":   state.radiator_fan,
-        "2step": state.two_step,
+        "fuel":  engine and 0 < state.fuel_level < FUEL_LOW_PCT,
+        "fan":   engine and state.radiator_fan,
+        "2step": engine and state.two_step,
         "brake": io.parking_brake,
         "batt":  False,
     }
@@ -202,7 +264,7 @@ def compute_alarms(state):
     alarms = []
     if state.rpm < MIN_RUNNING_RPM:
         return alarms
-    if state.lambda_afr > ALARM_LEAN_LAMBDA:
+    if lambda_state(state) == "lean":
         alarms.append("LEAN")
     if state.engine_temp > ALARM_OVERHEAT_C:
         alarms.append("OVERHEAT")

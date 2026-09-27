@@ -39,6 +39,7 @@ class MapItem(QQuickItem):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self.visibleChanged.connect(self._on_visible_changed)
         self.setFlag(QQuickItem.ItemHasContents, True)
 
         self._map = RoadMap()
@@ -70,7 +71,8 @@ class MapItem(QQuickItem):
     def _set_lat(self, v):
         self._lat = float(v)
         self.poseChanged.emit()
-        self.update()
+        if self.isVisible():
+            self.update()
 
     def _get_lon(self):
         return self._lon
@@ -78,7 +80,8 @@ class MapItem(QQuickItem):
     def _set_lon(self, v):
         self._lon = float(v)
         self.poseChanged.emit()
-        self.update()
+        if self.isVisible():
+            self.update()
 
     def _get_heading(self):
         return self._heading
@@ -86,7 +89,8 @@ class MapItem(QQuickItem):
     def _set_heading(self, v):
         self._heading = float(v)
         self.poseChanged.emit()
-        self.update()
+        if self.isVisible():
+            self.update()
 
     lat = Property(float, _get_lat, _set_lat, notify=poseChanged)
     lon = Property(float, _get_lon, _set_lon, notify=poseChanged)
@@ -99,9 +103,23 @@ class MapItem(QQuickItem):
         if v != self._dim:
             self._dim = float(v)
             self.dimChanged.emit()
-            self.update()
+            if self.isVisible():
+                self.update()
 
     dim = Property(float, _get_dim, _set_dim, notify=dimChanged)
+
+    # The setters skip update() while hidden: the carousel slot's
+    # visible:false does NOT stop updatePaintNode on a dirtied item (found
+    # 2026-08-11 — the hidden map restitched ~20x/s behind every other
+    # layout), so the item must not dirty itself off-screen. Repaint the
+    # pose accumulated while hidden the moment the item comes back.
+    def _on_visible_changed(self):
+        # visibleChanged reports EFFECTIVE visibility (ancestor-aware):
+        # repaint what accumulated while the carousel slot was hidden.
+        # (An itemChange() override would be the C++ way, but PySide6
+        # never dispatches it to Python — verified on 6.7.3 and 6.11.)
+        if self.isVisible():
+            self.update()
 
     # --- scene-graph build ---
 

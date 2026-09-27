@@ -82,12 +82,12 @@ Item {
             columnSpacing: 10
             rowSpacing: 6
             MicroCell { label: "AIR";    value: Math.round(sensors.air_temp) + " °C"
-                        warn: sensors.air_temp > 58; warnColor: Theme.ttAmber }
+                        warn: sensors.air_temp > sensors.thr.iat_warn; warnColor: Theme.ttAmber }
             MicroCell { label: "ENGINE"; value: Math.round(sensors.engine_temp) + " °C"
-                        warn: sensors.engine_temp > 104 }
+                        warn: sensors.engine_temp > sensors.thr.temp_warn }
             MicroCell { label: "OIL";    value: sensors.oil_pressure_bar.toFixed(1) + " BAR" }
             MicroCell { label: "EGT";    value: card.egtActive ? Math.round(card.egtAvg) + " °C" : "—"
-                        warn: card.egtActive && card.egtAvg > 750 }
+                        warn: card.egtActive && card.egtAvg > sensors.thr.egt_hot }
             MicroCell { label: "FUEL P"; value: sensors.fuel_pressure_bar.toFixed(1) + " BAR" }
             MicroCell { label: "LEVEL";  value: Math.round(sensors.fuel_level) + " %" }
             MicroCell { label: "OIL T";  value: Math.round(sensors.oil_temp) + " °C"
@@ -151,7 +151,7 @@ Item {
             width: parent.width
             height: 176
             readonly property color valueColor:
-                sensors.map > 1.32 ? Theme.ttRed : Theme.boostNormal
+                sensors.map > sensors.thr.boost_warn ? Theme.ttRed : Theme.boostNormal
             // tight glyph bounds — the Kivy build positions the title/unit from
             // the rendered texture height, not the (leading-padded) line box
             TextMetrics {
@@ -200,15 +200,16 @@ Item {
             id: lambdaBlock
             width: parent.width
             height: 176
-            // Below ~500 rpm lambda pegs lean on ambient O2 — stay neutral.
-            readonly property bool burning: sensors.rpm >= 500
-            readonly property color valueColor: !card.live || !burning ? Theme.boostNormal
-                : sensors.lambda_afr < 0.85 ? Theme.ttAmber
-                : sensors.lambda_afr > 1.05 ? Theme.ttRed
+            // one verdict for every readout and the tell-tale
+            // (decisions.lambda_state: engine-running and throttle-open gated)
+            readonly property color valueColor: !card.live ? Theme.boostNormal
+                : sensors.lambda_state === "rich" ? Theme.ttAmber
+                : sensors.lambda_state === "lean" ? Theme.ttRed
                 : Theme.boostNormal
-            readonly property string tag: !card.live || !burning ? "STOICH"
-                : sensors.lambda_afr < 0.85 ? "RICH"
-                : sensors.lambda_afr > 1.05 ? "LEAN"
+            readonly property string tag: !card.live ? "STOICH"
+                : sensors.lambda_state === "hi" ? ""
+                : sensors.lambda_state === "rich" ? "RICH"
+                : sensors.lambda_state === "lean" ? "LEAN"
                 : "STOICH"
             TextMetrics {
                 id: lambdaMetrics
@@ -219,7 +220,8 @@ Item {
             Text {
                 id: lambdaValue
                 anchors.centerIn: parent
-                text: card.live ? sensors.lambda_afr.toFixed(2) : "1.00"
+                text: !card.live ? "1.00" : sensors.lambda_state === "hi" ? "HI"
+                    : sensors.lambda_afr.toFixed(2)
                 font.family: Theme.fontBold
                 font.bold: true
                 font.pixelSize: 120

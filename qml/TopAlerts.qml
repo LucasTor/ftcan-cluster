@@ -11,7 +11,7 @@ Item {
 
     property bool blinkOn: true
     Timer {
-        interval: 400; running: true; repeat: true
+        interval: 400; running: alerts.visible; repeat: true
         onTriggered: alerts.blinkOn = !alerts.blinkOn
     }
 

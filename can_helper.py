@@ -40,6 +40,7 @@ MEASURE_MAP = {
     0x000F: ("wheel_speed_rr_kmh", 1),
     0x0027: ("lambda_afr", 0.001),          # general Exhaust O2 (from the wideband)
     0x0042: ("rpm", 1),
+    0x0047: ("ignition_deg", 0.1),        # "ECU Ignition Advance/Retard", ° (1 kHz)
     0x008C: ("oil_temp", 0.1),
     # Flex-fuel ethanol content (%). "Fuel Ethanol Percentage", DataID 0x021C,
     # broadcast by the ECU at 10Hz. Added late to FTCAN 2.0 (protocol revision 043,
@@ -102,11 +103,17 @@ def _decode(cid, data, seg):
         if b0 == 0xFF:                          # single packet
             _pairs(bytes(data[1:]), out)
         elif b0 == 0x00:                        # segment 0: total length + payload start
+            if len(data) < 3:
+                return out
             total = (data[1] << 8) | data[2]
-            seg[cid] = [total, bytearray(data[3:])]
+            seg[cid] = [total, bytearray(data[3:]), 1]   # + next segment index
         elif cid in seg:                        # continuation segment
-            seg[cid][1] += bytes(data[1:])
-            total, buf = seg[cid]
+            total, buf, nxt = seg[cid]
+            if b0 != nxt:                       # a segment went missing: the
+                del seg[cid]                    # rest would decode as garbage
+                return out
+            buf += bytes(data[1:])
+            seg[cid][2] = nxt + 1
             if len(buf) >= total:
                 _pairs(bytes(buf[:total]), out)
                 del seg[cid]
@@ -126,7 +133,7 @@ def _apply(state, measures, product_type=None):
             updates[field] = val * scale
         elif did == DATAID_GEAR:
             updates["gear"] = val
-            updates["gear_label"] = GEAR_LABEL.get(val, str(val))
+            updates["gear_label"] = GEAR_LABEL.get(val, "-")   # never a 6-char number in the hub
         elif did == DATAID_LAUNCH:
             updates["two_step"] = (val != 0)
         elif did == DATAID_FAN:

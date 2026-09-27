@@ -6,77 +6,73 @@ the shared ``SensorState``. Fields are written directly (not via
 ``state.update()``) so GPS activity never stamps the CAN-activity clock and
 break the no-CAN demo detection.
 
-Two sources, tried in order:
+The module is the owner's **VK-162 dongle — verified a genuine u-blox 7**
+(USB ``1546:01a7``; MON-VER: ROM CORE 1.00 (59842), HW 00070000, PROTVER
+14.00). Its exact udev identity is the default device path; a ``*u-blox*``
+glob and the ``GPS_DEV`` env remain as fallbacks for a swapped module. Reads
+NMEA 0183 — the ``$..RMC`` sentence carries fix, speed and course, and
+sentences failing their checksum are dropped. The baud is auto-detected
+(replacement clones of this dongle ship u-blox, CASIC, MTK or SiRF silicon —
+SiRF talks 4800, the rest 9600; ``GPS_BAUD`` pins it explicitly). On every
+port open we send 5 Hz fix-rate commands in the u-blox, CASIC and MTK
+dialects (RAM-only; each chip ignores the dialects it doesn't speak).
 
-  * **USB GPS module**: the owner's **VK-162** (u-blox 7, USB CDC, 9600 baud).
-    Discovered via ``/dev/serial/by-id/*u-blox*`` — NOT a bare ``ttyACM``
-    number, because the CANable may also enumerate a CDC serial interface and
-    grab ``ttyACM0``; matching by udev identity can never open the CAN
-    adapter's port by mistake. Set ``GPS_DEV`` to an explicit path to override
-    (e.g. for a non-u-blox module). Reads NMEA 0183 — the ``$..RMC`` sentence
-    carries fix, speed and course, and sentences failing their checksum are
-    dropped. The baud is auto-detected (clones of this dongle ship u-blox,
-    CASIC, MTK or SiRF silicon — SiRF talks 4800, the rest 9600; ``GPS_BAUD``
-    pins it explicitly). On every port open we send 5 Hz fix-rate commands in
-    the u-blox, CASIC and MTK dialects (RAM-only; each chip ignores the
-    dialects it doesn't speak). If the device disappears mid-drive we fall
-    back to the mock and retry every few seconds.
-  * **Mock drive** (no module present): follows the real-street ``route`` baked
-    into ``map_data.json`` (São Marcos - RS) at town speeds, ping-ponging
-    between the route's ends, with a rate-limited heading so turns sweep
-    naturally instead of snapping.
+There is no mock/simulated position (removed 2026-08-13, owner's call):
+with no module or no fix the map sits still and ``qml/MapLayout.qml`` shows
+a status banner instead, driven by ``gps_present`` / ``gps_has_fix``.
 """
 
 import calendar
 import glob
-import json
-import math
 import os
 import time
 
 GPS_DEV = os.environ.get("GPS_DEV")            # explicit device path override
-GPS_ID_GLOB = "/dev/serial/by-id/*u-blox*"     # stable udev identity (VK-162)
+# the owner's module, by exact udev identity (verified on the Pi 2026-08-12)
+GPS_DEFAULT_DEV = ("/dev/serial/by-id/"
+                   "usb-u-blox_AG_-_www.u-blox.com_u-blox_7_-_"
+                   "GPS_GNSS_Receiver-if00")
+GPS_ID_GLOB = "/dev/serial/by-id/*u-blox*"     # fallback: any u-blox dongle
 GPS_BAUD = os.environ.get("GPS_BAUD")          # pin a baud; empty = auto-detect
 # candidate bauds, likeliest first: 9600 (u-blox/CASIC/MTK), 4800 (SiRF — the
 # BU-353S4-style receivers this dongle's listing claims to replace), then the
 # occasional high-rate factory config
 _BAUDS = [9600, 4800, 38400, 115200]
 
+DEVICE_POLL_S = 3      # how often to look for the module while it's absent
+
 
 def _gps_dev():
     """Path of the GPS serial device, or None if not plugged in."""
     if GPS_DEV:
         return GPS_DEV if os.path.exists(GPS_DEV) else None
+    if os.path.exists(GPS_DEFAULT_DEV):
+        return GPS_DEFAULT_DEV
     hits = sorted(glob.glob(GPS_ID_GLOB))
     return hits[0] if hits else None
-MAP_DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), "map_data.json")
-
-# mock drive tuning
-MOCK_HZ = 20               # position update rate (a real module does 1-10 Hz)
-MOCK_SPEED_KMH = 45.0      # cruise speed around town...
-MOCK_SPEED_SWING = 20.0    # ...swinging +/- this much over a slow cycle
-MOCK_TURN_RATE = 75.0      # max heading slew (deg/s) so corners sweep smoothly
-
-
-def _load_map():
-    with open(MAP_DATA) as f:
-        return json.load(f)
-
-
-def _meters_per_degree(lat0):
-    return 111132.95, 111319.49 * math.cos(math.radians(lat0))
 
 
 def read_gps(state):
     """Feed GPS position into the state forever (thread entry point)."""
+    announced = False
     while True:
         try:
             dev = _gps_dev()
             if dev:
+                announced = False
                 _read_nmea(state, dev)  # returns when the port drops
             else:
-                _mock_drive(state)      # returns if the device shows up
+                state.gps_present = False
+                state.gps_has_fix = False
+                if not announced:
+                    print("[gps] no GPS module — waiting", flush=True)
+                    announced = True
+                time.sleep(DEVICE_POLL_S)
         except Exception as e:
+            # clear BEFORE the back-off: the map must not sit on a stale
+            # "fix" with no banner while the port is gone
+            state.gps_present = False
+            state.gps_has_fix = False
             print("[gps] error:", e, flush=True)
             time.sleep(3)
 
@@ -131,8 +127,11 @@ def _read_nmea(state, dev):
     """Read RMC sentences from a USB NMEA module until the port fails."""
     import serial  # already a dependency (pyserial)
 
+    state.gps_present = True   # "WAITING FOR GPS FIX" while we probe bauds
+    state.gps_has_fix = False
     baud = _detect_baud(dev)
     if baud is None:
+        state.gps_present = False  # plugged in but mute: as good as absent
         print(f"[gps] {dev}: no valid NMEA at any baud, retrying", flush=True)
         time.sleep(3)
         return
@@ -150,23 +149,33 @@ def _read_nmea(state, dev):
                 continue
             f = line.split("*")[0].split(",")
             # $GxRMC,time,status,lat,N/S,lon,E/W,speed(kn),course,...
-            if len(f) < 9 or f[2] != "A":
+            if len(f) < 9:
+                continue
+            if f[2] != "A":
+                state.gps_has_fix = False
                 continue  # V = no fix yet
             try:
-                state.lat = _nmea_deg(f[3], f[4])
-                state.lon = _nmea_deg(f[5], f[6])
-                state.gps_speed_kmh = float(f[7] or 0) * 1.852
-                if f[8]:  # course is empty when stationary — keep the last one
-                    state.heading_deg = float(f[8])
+                lat = _nmea_deg(f[3], f[4])
+                lon = _nmea_deg(f[5], f[6])
+                speed = float(f[7] or 0) * 1.852
+                # course is empty when stationary — keep the last one
+                heading = float(f[8]) if f[8] else None
                 # UTC time (f[1] hhmmss[.sss]) + date (f[9] ddmmyy): the only
                 # true time source on the car (no RTC, no internet). Taken from
                 # A-status sentences only — before a fix the module may report
                 # a firmware-default date.
-                if len(f) > 9 and f[1] and f[9]:
-                    state.gps_time_utc = _rmc_epoch(f[1], f[9])
-                    state.gps_time_mono = time.monotonic()
-            except ValueError:
-                continue
+                epoch = (_rmc_epoch(f[1], f[9])
+                         if len(f) > 9 and f[1] and f[9] else None)
+            except (ValueError, OverflowError):
+                continue  # malformed field: the flag must not say "fix"
+            state.lat, state.lon = lat, lon
+            state.gps_speed_kmh = speed
+            if heading is not None:
+                state.heading_deg = heading
+            if epoch is not None:
+                state.gps_time_utc = epoch
+                state.gps_time_mono = time.monotonic()
+            state.gps_has_fix = True
 
 
 def _rmc_epoch(hms, dmy):
@@ -182,68 +191,3 @@ def _nmea_deg(v, hemi):
     deg = int(v / 100)
     dec = deg + (v - deg * 100) / 60.0
     return -dec if hemi in ("S", "W") else dec
-
-
-def _mock_drive(state):
-    """Drive the baked São Marcos route until a real GPS device appears."""
-    data = _load_map()
-    lat0, lon0 = data["origin"]
-    m_lat, m_lon = _meters_per_degree(lat0)
-    route = data["route"]
-    print(f"[gps] no GPS module — mock drive on baked route "
-          f"({len(route)} pts)", flush=True)
-
-    # start downtown (route point nearest the map origin), not at a far end
-    seg_i = min(range(len(route) - 1), key=lambda i: math.hypot(*route[i]))
-    seg_t, direction = 0.0, 1             # 0..1 along the segment, +/-1
-    e, n = route[seg_i]
-    heading = 0.0
-    t = 0.0
-    dt = 1.0 / MOCK_HZ
-
-    while _gps_dev() is None:
-        speed_kmh = MOCK_SPEED_KMH + MOCK_SPEED_SWING * math.sin(t / 19.0)
-        step = speed_kmh / 3.6 * dt
-
-        # advance along the polyline, ping-ponging at the ends
-        while step > 0:
-            ax, ay = route[seg_i]
-            bx, by = route[seg_i + 1]
-            seg_len = math.hypot(bx - ax, by - ay) or 1e-9
-            remain = (1.0 - seg_t) * seg_len if direction > 0 else seg_t * seg_len
-            if step < remain:
-                seg_t += direction * step / seg_len
-                step = 0
-            else:
-                step -= remain
-                seg_i += direction
-                if seg_i >= len(route) - 1 or seg_i < 0:
-                    direction = -direction
-                    seg_i = max(0, min(len(route) - 2, seg_i))
-                    seg_t = 1.0 if direction < 0 else 0.0
-                else:
-                    seg_t = 0.0 if direction > 0 else 1.0
-            ax, ay = route[seg_i]
-            bx, by = route[seg_i + 1]
-            e = ax + (bx - ax) * seg_t
-            n = ay + (by - ay) * seg_t
-
-        # heading: slew toward the segment bearing at a car-like turn rate
-        want = math.degrees(math.atan2((bx - ax) * direction,
-                                       (by - ay) * direction))  # ° cw from north
-        diff = (want - heading + 180) % 360 - 180
-        max_step = MOCK_TURN_RATE * dt
-        heading = (heading + max(-max_step, min(max_step, diff))) % 360
-
-        state.lat = lat0 + n / m_lat
-        state.lon = lon0 + e / m_lon
-        state.heading_deg = heading
-        state.gps_speed_kmh = speed_kmh
-        # bench clock: feed system time as the mock "GPS" time (a bench Mac/Pi
-        # has NTP; on the car this path only runs with no module plugged in)
-        state.gps_time_utc = time.time()
-        state.gps_time_mono = time.monotonic()
-
-        t += dt
-        time.sleep(dt)
-    print(f"[gps] {_gps_dev()} appeared — switching to NMEA", flush=True)

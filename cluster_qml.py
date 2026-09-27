@@ -11,7 +11,8 @@ incl. the boot bulb check, the thresholds, the media toast) plus
 banner — the critical alarms blink in the tell-tale row (owner's call,
 2026-08-05).
 
-Run standalone (self-animates via the no-CAN demo + mock GPS) or through
+Run standalone (gauges self-animate via the no-CAN demo; the map needs a
+real GPS module — there is no mock position) or through
 ``start_cluster_qml.py`` for the full reader-thread setup.
 """
 
@@ -35,7 +36,8 @@ from decisions import (EXIT_GAME, LAYOUT_NAMES, NO_CAN_DEMO_DELAY,
                        INTRO_PAUSE_MS, INTRO_SWEEP_MS, INTRO_GAUGE_HOLD_MS,
                        INTRO_DIAL_HOLD_MS, INTRO_RETURN_MS, MEDIA_ART_ICON,
                        PILLS, BulbCheck, MediaToast, PeakTracker, acc_active,
-                       clock_text, compute_pills, gamepad_present,
+                       THRESHOLDS, can_stale, clock_text, compute_pills,
+                       demo_allowed, gamepad_present, gps_banner, lambda_state,
                        startup_index, wifi_connected)
 from map_geometry import StreetNamer
 from model import SensorState
@@ -66,9 +68,18 @@ _INTRO_QML = {
 _SENSOR_FLOATS = (
     "rpm", "map", "tps", "air_temp", "engine_temp", "oil_temp",
     "oil_pressure_bar", "fuel_pressure_bar", "lambda_afr", "battery",
-    "fuel_level", "ethanol", "egt1", "egt2", "egt3", "egt4",
+    "fuel_level", "ethanol", "ignition_deg", "egt1", "egt2", "egt3", "egt4",
     "lat", "lon", "heading_deg", "wheel_speed_fl_kmh",
 )
+# CAN-fed mirrors: shown at their defaults while CAN is stale (see
+# decisions.can_stale) so a dropout never leaves a frozen rpm on screen
+_CAN_FLOATS = frozenset((
+    "rpm", "map", "tps", "air_temp", "engine_temp", "oil_temp",
+    "oil_pressure_bar", "fuel_pressure_bar", "lambda_afr", "battery",
+    "fuel_level", "ethanol", "ignition_deg", "egt1", "egt2", "egt3", "egt4",
+    "wheel_speed_fl_kmh",
+))
+_CAN_DEFAULTS = {"lambda_afr": 1.0}
 
 
 class SensorBridge(QObject):
@@ -83,13 +94,17 @@ class SensorBridge(QObject):
     _ns = locals()
     for _f in _SENSOR_FLOATS:
         _ns[_f + "Changed"] = Signal()
+        # QML reads the value last mirrored by tick() (blanked while CAN
+        # is stale), falling back to the raw state before the first tick
         _ns[_f] = Property(
-            float, (lambda a: lambda s: float(getattr(s._state, a)))(_f),
+            float, (lambda a: lambda s: s._prev.get(
+                a, float(getattr(s._state, a))))(_f),
             notify=_ns[_f + "Changed"])
     del _ns, _f
 
     gear_labelChanged = Signal()
-    gear_label = Property(str, lambda s: str(s._state.gear_label),
+    gear_label = Property(str, lambda s: s._prev.get(   # "N" while CAN is stale
+        "gear_label", str(s._state.gear_label)),
                           notify=gear_labelChanged)
     track_titleChanged = Signal()
     track_title = Property(str, lambda s: str(s._state.track_title),
@@ -148,6 +163,21 @@ class SensorBridge(QObject):
     clock_textChanged = Signal()
     clock_text = Property(str, lambda s: s._clock_text,
                           notify=clock_textChanged)
+    # map-layout GPS status banner ("" = fix good, hidden)
+    gps_bannerChanged = Signal()
+    gps_banner = Property(str, lambda s: s._gps_banner,
+                          notify=gps_bannerChanged)
+    # mixture verdict shared by the tell-tale and every lambda readout
+    # ("" / "lean" / "rich" / "hi" — hi = wideband reporting 9.999, no sensor)
+    # CAN went quiet after being live: readouts show "—" (decisions.can_stale)
+    can_staleChanged = Signal()
+    can_stale = Property(bool, lambda s: s._can_stale, notify=can_staleChanged)
+    lambda_stateChanged = Signal()
+    lambda_state = Property(str, lambda s: s._lambda_state,
+                            notify=lambda_stateChanged)
+    # readout colour thresholds (decisions.THRESHOLDS): the tiles never
+    # hard-code a number the tell-tales could disagree with
+    thr = Property('QVariantMap', lambda s: dict(THRESHOLDS), constant=True)
     nightChanged = Signal()
     night = Property(bool, lambda s: bool(s._state.night), notify=nightChanged)
     liveChanged = Signal()
@@ -210,6 +240,9 @@ class SensorBridge(QObject):
         self._street_name = ""
         self._street_tick = 0
         self._clock_text = ""
+        self._gps_banner = ""
+        self._lambda_state = ""
+        self._can_stale = False
         self._prev = {}   # last-emitted value per property (change detection)
 
         # boot bulb check: chase down the row + all-on, timed to end with the
@@ -281,7 +314,7 @@ class SensorBridge(QObject):
                 self.next_layout()
             # in production ACC the demo must stay out: the media screen shows
             # the real Bluetooth state, not the fake playlist / fake gauges
-            if (state.since_can() > NO_CAN_DEMO_DELAY
+            if (state.since_can() > NO_CAN_DEMO_DELAY and demo_allowed(state)
                     and not (self._acc and not DEV)):
                 demo_t = self._demo.feed(state, now)
             else:
@@ -298,6 +331,9 @@ class SensorBridge(QObject):
                 self._street_tick = 0
                 self._street_name = self._streets.sample(state.lat, state.lon)
             self._clock_text = clock_text(state, now)
+            self._gps_banner = gps_banner(state)
+            self._lambda_state = lambda_state(state)
+            self._can_stale = can_stale(state)
 
         self._emit_changes()
 
@@ -305,12 +341,18 @@ class SensorBridge(QObject):
         """Fire the change signal of every property whose value moved."""
         prev = self._prev
         state = self._state
+        stale = self._can_stale
         for name in _SENSOR_FLOATS:
-            v = float(getattr(state, name))
+            if stale and name in _CAN_FLOATS:
+                v = _CAN_DEFAULTS.get(name, 0.0)
+            else:
+                v = float(getattr(state, name))
             if v != prev.get(name):
                 prev[name] = v
                 getattr(self, name + "Changed").emit()
-        for name, v in (("gear_label", str(state.gear_label)),
+        for name, v in (("gear_label", "N" if stale else str(state.gear_label)),
+                        ("lambda_state", self._lambda_state),
+                        ("can_stale", self._can_stale),
                         ("night", bool(state.night)),
                         ("live", self._live),
                         ("pill_chase", self._pill_chase),
@@ -330,6 +372,7 @@ class SensorBridge(QObject):
                         ("toast_line2", self._toast_line2),
                         ("street_name", self._street_name),
                         ("clock_text", self._clock_text),
+                        ("gps_banner", self._gps_banner),
                         ("peak_rpm", self._peaks.rpm),
                         ("peak_boost", self._peaks.boost),
                         ("peak_speed", self._peaks.speed),
@@ -422,7 +465,7 @@ def run_cluster(state):
 
 if __name__ == "__main__":
     # Standalone run: feed the map layout's position from the GPS thread as
-    # well — mock drive, or a real USB module if present.
+    # well (real USB module only — without one the map shows its banner).
     from threading import Thread
     from gps_helper import read_gps
 

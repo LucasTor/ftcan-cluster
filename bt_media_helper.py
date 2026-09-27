@@ -333,6 +333,10 @@ class _ArtFetcher:
             # be re-primed or cover art stays gone for the rest of the run
             self._primed = None
             self._retry_at = time.monotonic() + 5.0
+            try:  # never leave a partial file around
+                os.unlink(target)
+            except OSError:
+                pass
             print("[bt] cover art fetch failed (will re-prime):", e,
                   flush=True)
         return self._path
@@ -416,6 +420,7 @@ def read_bt_media(state):
     """Feed Bluetooth media info into the state forever (thread entry point)."""
     last = {}
     down_logged = False
+    last_poll_err = None
     art = _ArtFetcher()
     presenter = _TrackPresenter(art)
     while True:
@@ -433,29 +438,37 @@ def read_bt_media(state):
             continue
         down_logged = False
 
-        vals, meta = parse_managed_objects(objects)
-        if vals["bt_connected"]:
-            state.stamp_bt()  # a real phone is here — demo playlist backs off
-        # write only on change: with no phone around, the idle values land
-        # once and then the demo playlist (demo.DemoFeed) owns the fields.
-        # Title/artist/album are HELD BACK — the presenter swaps them
-        # atomically together with the cover art (see _TrackPresenter).
-        if vals != last:
-            _log_changes(last, vals)
-            if vals["track_position_s"] != last.get("track_position_s"):
-                # stamp the AVRCP position event so the media screen's
-                # progress bar can extrapolate between events while playing
-                state.track_position_mono = time.monotonic()
-            last = vals
-            for key, value in vals.items():
-                if key not in _TrackPresenter.HELD:
-                    setattr(state, key, value)  # direct writes — see docstring
-        if not vals["bt_connected"]:
-            art.reset()
-            presenter.reset()
-        elif meta["device_mac"]:
-            art.prime(meta["device_mac"])
-        presenter.sample(state, vals, meta)
+        try:
+            vals, meta = parse_managed_objects(objects)
+            if vals["bt_connected"]:
+                state.stamp_bt()  # a real phone is here — demo playlist backs off
+            # write only on change: with no phone around, the idle values land
+            # once and then the demo playlist (demo.DemoFeed) owns the fields.
+            # Title/artist/album are HELD BACK — the presenter swaps them
+            # atomically together with the cover art (see _TrackPresenter).
+            if vals != last:
+                _log_changes(last, vals)
+                if vals["track_position_s"] != last.get("track_position_s"):
+                    # stamp the AVRCP position event so the media screen's
+                    # progress bar can extrapolate between events while playing
+                    state.track_position_mono = time.monotonic()
+                last = vals
+                for key, value in vals.items():
+                    if key not in _TrackPresenter.HELD:
+                        setattr(state, key, value)  # direct writes — see docstring
+            if not vals["bt_connected"]:
+                art.reset()
+                presenter.reset()
+            elif meta["device_mac"]:
+                art.prime(meta["device_mac"])
+            presenter.sample(state, vals, meta)
+        except Exception as e:
+            # a reply in a shape we don't expect (BlueZ/iOS quirk) must
+            # never end the reader: that freezes the media screen on a
+            # stale track for the rest of the drive
+            if str(e) != last_poll_err:   # once per distinct failure, not 1/s
+                last_poll_err = str(e)
+                print("[bt] poll failed (ignored):", e, flush=True)
         time.sleep(POLL_S)
 
 
