@@ -57,6 +57,20 @@ rolling back to Kivy would mean checking out a pre-removal commit and deploying 
   when other windows occlude the test window (compositor artifact — re-run with the window
   unobstructed before believing a bad grab). Irrelevant on the Pi (eglfs fullscreen, no
   compositor). Throwaway harness files: keep them in the scratchpad, never deploy them.
+- **No Mac? A headless Linux box renders it too (verified 2026-12-25 in a cloud session,
+  Ubuntu 24.04 x86_64):** Xvfb + Mesa llvmpipe gives Qt a real OpenGL window, so the
+  ring/map custom nodes DO render (unlike `offscreen`), with the 4x MSAA, on the Pi's own
+  Qt version. Recipe: `apt-get install libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4
+  libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xinerama0 libxcb-xkb1 libegl1
+  libgl1 libopengl0`; a python3.11 venv with `pyside6-essentials==6.7.3`; then
+  `xvfb-run -a -s "-screen 0 1920x1080x24" env QT_SCALE_FACTOR=2 LIBGL_ALWAYS_SOFTWARE=1
+  DEV=true python harness.py` — `QT_SCALE_FACTOR=2` stands in for the Retina factor, so
+  `view.grabWindow()` is exactly 1920×720. To put the app in a known state, feed
+  `state.update({...})` from a `QTimer` every ~40 ms (that IS a CAN frame: demo off,
+  tell-tales live; stop feeding for >3 s to get the dropout state) and wait out the 5 s
+  intro first. `view.frameSwapped` counts repaints (0/s = a truly static scene). End the
+  harness with `os._exit()` — a normal teardown destroys the bridge before the scene and
+  spams harmless "Cannot read property … of null" TypeErrors.
 
 ## Data flow (how a value reaches a pixel)
 
@@ -158,6 +172,57 @@ deploy.
   layers × 3 glowing classes + 4 core classes; ~2 ms/frame on the Pi). The journal gets
   `[map] redraw avg X.Xms over 600 frames` every ~20 s — check it after deploying map changes;
   glow layers are the first knob if the Pi can't hold 30 fps.
+
+## The mascot layout (fourth layout, `mascot` — written 2026-12-25, NOT yet deployed)
+
+- **What it is:** a character slot dead centre whose expression follows the turbo —
+  neutral off boost, happy on boost — inside a boost "charge ring", with two digital
+  wings: left = RPM number, gear box (doubles as the shift lamp), 20 shift LEDs over a
+  segmented RPM bar with the redline, big SPEED; right = big BOOST + LAMBDA and a 3×3
+  vitals grid (oil press / engine temp / EGT max · fuel press / oil temp / intake temp ·
+  battery / fuel level / ethanol). Owner picked this composition from rendered candidates.
+- **The character artwork is the OWNER'S OWN image files, not drawn in code** (the session
+  that built this would not draw the character the owner wanted, so the slot takes files):
+  `mascot/neutral.*`, `mascot/happy.*`, optional `mascot/alert.*` (png/svg/jpg — no WebP,
+  that plugin is in PySide6-Addons). `cluster_qml.mascot_art()` resolves them ONCE at
+  startup into the constant `sensors.mascot_art` map (restart after changing files;
+  `MASCOT_DIR` env overrides the folder for harnesses). With no files `qml/Mascot.qml`
+  shows a placeholder icon-font face; a file that fails to decode also falls back to it
+  (and logs "QML Image: Error decoding" to the journal). See `mascot/README.md` for the
+  art spec (square, transparent PNG, keep the figure inside the circle — the ring has
+  radius 270 around a 500 px slot, so square corners cover it).
+- **Mood logic is in `decisions.py`** (`MascotMood`, pure like `BulbCheck`):
+  happy above `MASCOT_HAPPY_ON_BAR` 0.15, back to neutral below `MASCOT_HAPPY_OFF_BAR`
+  0.08 (the gap keeps the bench demo's 0.06 bar cruise neutral), `MASCOT_MIN_DWELL_S`
+  0.5 between flips; the first flip is immediate. **"alert" = any BLINKING tell-tale is
+  active** (`MASCOT_ALERT_KEYS` is derived from `PILLS`' blinks flag: lambda/egt/temp/oil),
+  fed from the bridge's own `_pill_active` — so the face can never look happy while the
+  row blinks, and retuning a tell-tale threshold retunes the face. Consequence: the open
+  `EGT_HOT_C` = 750 °C question (pre-turbine probes run 800–950 °C) would also put the
+  face in alert on every pull — settle that threshold first if the EGT pill blinks under
+  boost. The demo never alerts (its row is dark); a CAN dropout rests the face at neutral.
+  Without `alert.*` art the neutral image is shown and the slot's red pulse ring is the
+  signal.
+- **Files:** `qml/MascotLayout.qml` (grid + the `Primary` readout component),
+  `qml/Mascot.qml` (the slot), `qml/MascotRing.qml` (boost ring, 4 `Shape`s — same cost
+  class as the street gauges' arcs), `qml/MascotTach.qml` (LEDs + RPM bar),
+  `qml/MascotVital.qml` (grid cell). Every readout goes through one gate,
+  `showing: sensors.live && !sensors.can_stale` ("—", bars empty, LEDs dark). Oil-pressure
+  and fuel-level digits take their red from the tell-tale's own verdict
+  (`sensors.pill_active`), the rest from `sensors.thr` — no thresholds in QML except the
+  street layout's oil-temp 120 and the rpm marks (redline 5500, shift 6000, LEDs from
+  3500, mirroring the other layouts).
+- **Adding a layout is now two edits:** `decisions.LAYOUT_NAMES` + one `LayoutSlot` in
+  `qml/Main.qml`. The carousel maths is n-slot (`sensors.layout_count`); it was hard-coded
+  `% 3`. Verified by cycling 0→1→2→3→0→1 through `bridge.next_layout()`: every switch,
+  including the 3→0 wrap, slides up and settles on the right slot. `MediaToast` keeps its
+  default bottom-left strip on this layout (nothing in it reaches below y = 662).
+- **Verified headlessly only** (the Linux recipe above, 15 fed states + the bench demo +
+  boot intro, zero QML warnings): repaints with constant data are 0/s, ~7.5/s while the
+  shift strobe runs, and the hidden layout adds nothing to the other layouts' frame
+  counts. Pending: eyes on the real panel, the Pi's frame budget during a pull (the ring
+  re-tessellates per boost change — check `./logs.sh` for anything unusual), and the
+  owner's artwork.
 
 ## The display panel (verified on the Pi 2026-07-29)
 
@@ -560,7 +625,7 @@ was cycled back to stock. Rebuild from these notes:
 
 ## The UI (QML build, 2026-08-04; the only build since 2026-08-07)
 
-A Qt Quick cluster — three layouts (street / detail / map), tell-tales incl. bulb check,
+A Qt Quick cluster — four layouts (street / detail / map / mascot), tell-tales incl. bulb check,
 intro sweeps, demo mode, flash-and-hold gesture. (There is no bottom alarm banner —
 removed 2026-08-05, owner's call — the critical alarms blink in the tell-tale row. The
 map HUD has no coords readout, and shows the top-left NowPlaying.) **DEPLOYED

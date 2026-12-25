@@ -27,15 +27,17 @@ Rectangle {
 
     // Layouts ride an infinite vertical carousel. carouselPos is a continuous
     // position that only ever advances, so every switch — including the
-    // 2 -> 0 wrap — slides up; each slot sits at its wrapped offset in
-    // [-1.5, +1.5) screen-heights from the animated position, and the slot
-    // that jumps from one side to the other does so fully off-screen.
+    // last -> 0 wrap — slides up; each slot sits at its wrapped offset in
+    // (-n/2, +n/2] screen-heights from the animated position (n = number of
+    // layouts), and the slot that jumps from one side to the other does so
+    // fully off-screen.
     // Off-screen slots stop rendering entirely — the hidden map must not
     // paint. Slides only animate once live (no strip settling during boot).
     // carouselTarget is the integer destination; carouselPos animates toward
     // it. Assign absolutely, never increment carouselPos — mid-animation it
     // reads back as the fractional in-flight value, and a fast second switch
     // would bake that fraction in (layouts settling cut in half).
+    readonly property int layoutCount: sensors.layout_count   // = slots below
     property real carouselPos: 0
     property int carouselTarget: 0
     property int _lastActive: 0
@@ -48,7 +50,8 @@ Rectangle {
         target: sensors
         function onLayoutChanged() {
             const a = sensors.active_layout
-            root.carouselTarget += ((a - root._lastActive) % 3 + 3) % 3
+            const n = root.layoutCount
+            root.carouselTarget += ((a - root._lastActive) % n + n) % n
             root._lastActive = a
             root.carouselPos = root.carouselTarget
         }
@@ -67,8 +70,9 @@ Rectangle {
         // edge to cut it, here the slot boundary must do it
         clip: true
         readonly property real rel: {
-            const r = (((index - root.carouselPos) % 3) + 3) % 3
-            return r > 1.5 ? r - 3 : r
+            const n = root.layoutCount
+            const r = (((index - root.carouselPos) % n) + n) % n
+            return r > n / 2 ? r - n : r
         }
         y: rel * root.height
         visible: y > -root.height && y < root.height
@@ -76,6 +80,7 @@ Rectangle {
     LayoutSlot { index: 0; StreetLayout {} }
     LayoutSlot { index: 1; DetailLayout {} }
     LayoutSlot { index: 2; MapLayout {} }
+    LayoutSlot { index: 3; MascotLayout {} }
 
     // night mode is palette-level: Theme dims informational colours in place
     // (no veil), so tell-tales and alarms stay full-brightness at night

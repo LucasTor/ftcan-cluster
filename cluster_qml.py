@@ -35,9 +35,10 @@ from decisions import (EXIT_GAME, LAYOUT_NAMES, NO_CAN_DEMO_DELAY,
                        RENDER_START_DELAY,
                        INTRO_PAUSE_MS, INTRO_SWEEP_MS, INTRO_GAUGE_HOLD_MS,
                        INTRO_DIAL_HOLD_MS, INTRO_RETURN_MS, MEDIA_ART_ICON,
-                       PILLS, BulbCheck, MediaToast, PeakTracker, acc_active,
-                       THRESHOLDS, can_stale, clock_text, compute_pills,
-                       demo_allowed, gamepad_present, gps_banner, lambda_state,
+                       PILLS, BulbCheck, MascotMood, MediaToast, PeakTracker,
+                       MASCOT_MOODS, THRESHOLDS, acc_active, can_stale,
+                       clock_text, compute_pills, demo_allowed,
+                       gamepad_present, gps_banner, lambda_state, mascot_alert,
                        startup_index, wifi_connected)
 from map_geometry import StreetNamer
 from model import SensorState
@@ -55,6 +56,29 @@ WIFI_POLL_MS = 3000
 TICK_MS = 33            # ~30 Hz, matching the Kivy render loop
 STREET_EVERY = 15       # street-name lookup every N ticks (~2 Hz is plenty)
 PAD_EVERY = 30          # gamepad-presence poll every N ticks (~1 Hz)
+
+# The mascot layout's character artwork is the owner's own image files, one
+# per mood, dropped into mascot/ (see mascot/README.md): neutral.* / happy.*
+# and optionally alert.*. MASCOT_DIR overrides the folder (capture harnesses).
+MASCOT_DIR = os.environ.get("MASCOT_DIR") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "mascot")
+# formats PySide6-Essentials can decode (no WebP — that plugin is in Addons)
+MASCOT_EXTS = (".png", ".svg", ".jpg", ".jpeg")
+
+
+def mascot_art(folder=None):
+    """{mood: file URL, or "" when that mood has no image} for Mascot.qml."""
+    folder = MASCOT_DIR if folder is None else folder
+    art = {}
+    for mood in MASCOT_MOODS:
+        art[mood] = ""
+        for ext in MASCOT_EXTS:
+            path = os.path.join(folder, mood + ext)
+            if os.path.isfile(path):
+                art[mood] = QUrl.fromLocalFile(path).toString()
+                break
+    return art
+
 
 # QML-side intro sweep timing (ms), from the shared spec
 _INTRO_QML = {
@@ -175,6 +199,11 @@ class SensorBridge(QObject):
     lambda_stateChanged = Signal()
     lambda_state = Property(str, lambda s: s._lambda_state,
                             notify=lambda_stateChanged)
+    # mascot layout: the character's expression (decisions.MascotMood —
+    # "neutral" off boost / "happy" on boost / "alert" under a blinking pill)
+    mascot_moodChanged = Signal()
+    mascot_mood = Property(str, lambda s: s._mascot_mood,
+                           notify=mascot_moodChanged)
     # readout colour thresholds (decisions.THRESHOLDS): the tiles never
     # hard-code a number the tell-tales could disagree with
     thr = Property('QVariantMap', lambda s: dict(THRESHOLDS), constant=True)
@@ -198,6 +227,11 @@ class SensorBridge(QObject):
                     constant=True)
     intro = Property('QVariantMap', lambda s: dict(_INTRO_QML), constant=True)
     media_art_icon = Property(int, lambda s: MEDIA_ART_ICON, constant=True)
+    # owner-supplied character images per mood ("" = none; resolved once at
+    # startup — restart the app after changing the files)
+    mascot_art = Property('QVariantMap', lambda s: dict(s._mascot_art),
+                          constant=True)
+    layout_count = Property(int, lambda s: len(LAYOUT_NAMES), constant=True)
 
     active_layout = Property(int, lambda s: s._active_layout,
                              notify=layoutChanged)
@@ -243,6 +277,9 @@ class SensorBridge(QObject):
         self._gps_banner = ""
         self._lambda_state = ""
         self._can_stale = False
+        self._mascot = MascotMood()
+        self._mascot_mood = "neutral"
+        self._mascot_art = mascot_art()
         self._prev = {}   # last-emitted value per property (change detection)
 
         # boot bulb check: chase down the row + all-on, timed to end with the
@@ -334,6 +371,13 @@ class SensorBridge(QObject):
             self._gps_banner = gps_banner(state)
             self._lambda_state = lambda_state(state)
             self._can_stale = can_stale(state)
+            # the demo keeps the tell-tale row dark (see _set_pills), so it
+            # never alerts the mascot either; real data reuses the row's
+            # own verdicts
+            self._mascot_mood = self._mascot.sample(
+                now, state.map,
+                alert=demo_t is None and mascot_alert(self._pill_active),
+                valid=not self._can_stale)
 
         self._emit_changes()
 
@@ -352,6 +396,7 @@ class SensorBridge(QObject):
                 getattr(self, name + "Changed").emit()
         for name, v in (("gear_label", "N" if stale else str(state.gear_label)),
                         ("lambda_state", self._lambda_state),
+                        ("mascot_mood", self._mascot_mood),
                         ("can_stale", self._can_stale),
                         ("night", bool(state.night)),
                         ("live", self._live),

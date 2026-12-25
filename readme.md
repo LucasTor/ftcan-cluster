@@ -30,6 +30,11 @@ Running in the car ([full video](docs/cluster-demo.mp4)):
   FUEL, BRAKE, 2-STEP, etc. Plus a standalone **WIFI** pill (top-left, hidden unless connected).
 - **No-CAN demo mode** — after ~3 s with no CAN frames (on a bench), an animated drive loop
   plays so the cluster is alive without the car. Real data takes over the moment it appears.
+- **Mascot layout** — one of the switchable layouts puts a character in the middle of the dash
+  whose expression follows the turbo (neutral off boost, happy on boost, alert while a critical
+  tell-tale blinks), ringed by a boost gauge and flanked by RPM / shift LEDs / speed on the left
+  and boost / lambda / nine vitals on the right. The artwork is your own image files — see
+  [`mascot/README.md`](mascot/README.md).
 
 ## Hardware
 
@@ -87,6 +92,7 @@ theme.py              All colours and layout constants (mirrored by qml/Theme.qm
 ring_item.py          Custom scene-graph item: the RPM dial's comet-trail ring
 map_item.py           Custom scene-graph item: the perspective street map
 qml/                  The QML scene (layouts, gauges, tell-tales, media UI)
+mascot/               Your character images for the mascot layout (neutral / happy / alert)
 fonts/                Bundled fonts (Share Tech Mono, Compagnon, …)
 deploy.sh             Deploy to the Pi and manage its read-only overlay
 logs.sh               Tail the running cluster's logs from the Pi

@@ -189,7 +189,7 @@ def gps_banner(state):
 
 
 # --- layouts ---
-LAYOUT_NAMES = ["street", "detail", "map"]
+LAYOUT_NAMES = ["street", "detail", "map", "mascot"]
 STARTUP_LAYOUT = os.environ.get("LAYOUT", "street")
 
 
@@ -257,6 +257,58 @@ def compute_pills(state):
         "brake": io.parking_brake,
         "batt":  False,
     }
+
+
+# --- mascot layout (fourth layout, `mascot`) ---
+# The character in the middle of that layout mirrors the turbo: neutral off
+# boost, happy on boost. Hysteresis plus a short minimum dwell keep a manifold
+# pressure hovering around atmospheric (part-throttle cruise, the 2-step
+# building) from strobing the face. A blinking tell-tale always wins — the
+# character must never look happy while the row says the engine is being
+# hurt — so the alert set IS the blinking pills (one source of truth: retune
+# a tell-tale threshold and the face follows).
+MASCOT_HAPPY_ON_BAR = 0.15     # boost above this -> happy
+MASCOT_HAPPY_OFF_BAR = 0.08    # ...and back to neutral below this
+MASCOT_MIN_DWELL_S = 0.5       # hold a boost mood at least this long
+MASCOT_ALERT_KEYS = tuple(k for k, _icon, _color, blinks in PILLS if blinks)
+MASCOT_MOODS = ("neutral", "happy", "alert")
+
+
+def mascot_alert(pills):
+    """True while any blinking (critical) tell-tale in ``pills`` is active."""
+    return any(pills.get(k) for k in MASCOT_ALERT_KEYS)
+
+
+class MascotMood:
+    """The mascot's expression: 'neutral' / 'happy' / 'alert'.
+
+    Pure logic (like ``BulbCheck``): feed ``sample()`` every tick and render
+    the returned mood. ``valid`` is False while there is nothing real to
+    react to (boot intro, CAN dropout) — the face rests at neutral.
+    """
+
+    def __init__(self):
+        self._happy = False
+        self._flip_t = None   # time of the last neutral<->happy flip
+
+    def sample(self, t, boost_bar, alert=False, valid=True):
+        if not valid:
+            self._happy = False
+            self._flip_t = None
+            return "neutral"
+        want = self._happy
+        if self._happy and boost_bar < MASCOT_HAPPY_OFF_BAR:
+            want = False
+        elif not self._happy and boost_bar > MASCOT_HAPPY_ON_BAR:
+            want = True
+        if want != self._happy and (
+                self._flip_t is None
+                or t - self._flip_t >= MASCOT_MIN_DWELL_S):
+            self._happy = want
+            self._flip_t = t
+        if alert:
+            return "alert"
+        return "happy" if self._happy else "neutral"
 
 
 def compute_alarms(state):
