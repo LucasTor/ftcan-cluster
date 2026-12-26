@@ -109,10 +109,18 @@ deploy.
   Fan, 2-step/launch, and ECU output states only live here.
   - **2-step / launch:** `DataID 0x0007` "ECU Launch Mode" (nonzero = a launch mode armed), or
     `DataID 0x0048` "2 Step Signal" (Note 7 = 0:off/1:on).
-  - **Radiator fan:** read via the dedicated `DataID 0x004D` "ECU Eletro Fan" measure (Note 7 =
-    0:off/1:on) → `SensorState.radiator_fan`. (The fan is physically wired to gray output 3, but the
-    ECU's electro-fan function reports its state on this measure regardless of output.) An alternative
-    source is the **Generic outputs state** bitmask `DataID 0x0152` (Note 9: bit N = Output N+1 on).
+  - **Radiator fan:** `SensorState.radiator_fan` = bit 2 (gray output 3) of the **Generic
+    outputs state** bitmask `DataID 0x0152` (Note 9: bit N = Output N+1) since 2026-09-29.
+    The dedicated `DataID 0x004D` "ECU Eletro Fan" measure is NOT the output state: the
+    real ECU streams it as 1 whenever powered (engine off, coolant 17 °C, captures months
+    apart) while 0x0152 reads 0 — it kept the FAN pill permanently lit. Both are logged on
+    change (`[can] outputs bitmask`, `[can] eletro-fan measure`). **Then verified
+    2026-09-29 with the fan threshold forced to -2 °C (relay on, fan unplugged) vs
+    normal, incl. a 90 s timestamped trace across the toggle: NO DataID follows the
+    relay — 0x004D stays 1, 0x0152 stays 0, only analog noise moves. The ECU does not
+    publish the fan output on this firmware.** So the FAN pill now reads a GPIO:
+    `Pin.FAN=26` (old E), the relay coil sensed through a PC817 module like the
+    alternator — pill dark until wired; check polarity with `./logs.sh gpio`.
 - **The sender is identifiable per frame:** bits 28–14 of the 29-bit arbitration ID are the
   ProductID (`(ProductTypeID << 5) | unique`, so `arbitration_id >> 19` = ProductTypeID). When two
   devices broadcast the same DataID, gate on the sender via `SOURCE_GATE` in `can_helper.py`
@@ -173,7 +181,7 @@ deploy.
   `[map] redraw avg X.Xms over 600 frames` every ~20 s — check it after deploying map changes;
   glow layers are the first knob if the Pi can't hold 30 fps.
 
-## The mascot layout (fourth layout, `mascot` — written 2026-12-25/26, NOT yet deployed)
+## The mascot layout (`mascot`, the first in the carousel — written 2026-12-25/26, NOT yet deployed)
 
 - **What it is:** a character slot dead centre that reacts to the turbo, inside a boost
   "charge ring", with two digital wings: left = RPM number, gear box (doubles as the shift
@@ -273,6 +281,103 @@ deploy.
   ever makes the pose tremble (then raise `MASCOT_POSE_SLACK_BAR` / `_SMOOTH_S`).
   Scratchpad-only checks used: `t_pose.py` (pose logic: ramps, held pressures, launch,
   ripple, demo trace), `t_mascot_art.py` (loader + exact decode), `capture.py --sweep`.
+
+## Boot time (measured + trimmed 2026-10-05)
+
+Judge every change by the `[boot] first frame at uptime X.XXs` journal line
+(one-shot, printed by `run_cluster` on the first `frameSwapped`); the firmware
+stage before the kernel is NOT in that number (no log of it exists — stopwatch
+power-on → first pixels if it matters; EEPROM has `BOOT_UART=1`, `BOOT_ORDER=0xf461`
+= SD first, so nothing obvious to gain there without a stopwatch).
+
+- **Baseline (stock, RW root):** service started @5.6 s, first frame ≈ 11 s.
+  Kernel+initrd 2.8 s (SD card detected 1.6 s, root mounted 2.5 s; 14 MB gzip
+  initrd, MODULES=most), userspace→service 2.7 s (`After=multi-user.target`,
+  critical chain through armbian-ramlog/zram `var-log.mount` and the
+  bluetooth→bluealsa chain), `poetry run` 1.6 s cold, python→first frame 3.8 s
+  cold / 1.3 s warm. The QML disk cache was tested and saves NOTHING (~1.2 s
+  warm either way — the warm floor is eglfs/EGL + Qt init). RoadMap/StreetNamer
+  JSON loads are ~30 ms, irrelevant.
+- **Now (RO overlay boot, 2 boots):** service @4.3–4.6 s, **first frame
+  @7.7–7.9 s** (±0.15 s boot-to-boot — never judge a change on one boot).
+  Done by `tools/pi/setup_fastboot.sh` (idempotent, run in a `--no-ro`
+  window; it is the thing that refreshes the launcher copy in /usr/local/bin
+  AND the unit files in /etc — plain `./deploy.sh` refreshes neither):
+  1. launcher execs the poetry venv's python directly (glob
+     `/root/.cache/pypoetry/virtualenvs/can-cluster-*/bin/python`, falls back
+     to `poetry run`);
+  2. `tools/pi/can-cluster.service` (now in-repo) orders `After=basic.target
+     dev-dri-card1.device` instead of multi-user — all reader threads retry
+     until can0 / GPS tty / bluetoothd exist, so nothing else is needed;
+  3. disabled: armbian-ramlog, armbian-zram-config (no zram log/swap any more —
+     under overlayroot every write is RAM anyway; journal persists at
+     `SystemMaxUse=20M` in RW windows), keyboard/console-setup,
+     rpi-display-backlight, e2scrub, cron, apt/dpkg/man-db/logrotate/fstrim
+     timers. Kept: ssh/late-ssh, late-network (wifi for deploys), hciuart +
+     bluetooth stack, can0, timesyncd, fake-hwclock;
+  4. `start_cluster_qml.py` imports the reader modules lazily inside their
+     threads (`reader()` wrapper — python-can/pyserial/lgpio/dbus cost ~0.5 s
+     cold on the main thread before Qt even started; the wrapper also prints
+     a traceback if a reader dies, which used to vanish inside the Future);
+  5. `cluster-prefetch.service` → `tools/pi/prefetch_tool.py run`
+     (DefaultDependencies=no, starts with systemd @3.3 s): fadvises the exact
+     page ranges in `tools/pi/prefetch.list` (484 files / 166 MB, generated by
+     `prefetch_tool.py gen` on the Pi right after a COLD boot — regenerate
+     after PySide6/mesa/python upgrades or a venv path change) at IDLE I/O
+     priority under mq-deadline (it switches the SD's scheduler itself and
+     re-asserts it per batch: `armbian-hardware-optimization` writes "none"
+     back at ~4.7 s from a backgrounded part of its script, after systemd
+     reported it finished — a drop-in ExecStartPost lost that race) and sets
+     `read_ahead_kb=2048`. **Worth only ~0.3 s** — see below. Iterations that
+     did NOT work: saturating prefetch at normal priority (SD busy 2 s,
+     basic.target +1.3 s, first frame unchanged); `IOSchedulingClass=idle` on
+     the unit (the interpreter's own start then lost 0.8 s behind other
+     readers — the tool drops itself to idle AFTER startup via ioprio_set).
+  6. config.txt: `camera_auto_detect=0 display_auto_detect=0 boot_delay=0
+     disable_splash=1`, `dtparam=audio=on` removed (Pi 5 has no analog audio
+     card anyway — `/proc/asound/cards` was identical). Firmware-stage, so
+     unmeasured; backup at `/boot/firmware/config.txt.bak-2026-10-05`.
+- **Why the cold reads can't be hidden on this card:** the app's cold start
+  reads 166 MB; the SD streams 66–83 MB/s and demand paging of big libraries
+  is already near-sequential (2.4 s cold penalty ≈ 166 MB / 70 MB/s). The
+  disk is busy for the entire boot (kernel modules, systemd, then the app),
+  so a prefetch has few idle gaps to use — the transfer time is the floor.
+  **Only reading fewer bytes helps:** the biggest item is **Mesa's
+  `libLLVM-15.so.1` — 44–50 MB of a 106 MB file touched purely by the dynamic
+  linker** (relocations/symbols; the v3d driver never calls LLVM, but
+  `libgallium` links it). Options: a mesa built with `-Dllvm=disabled
+  -Dgallium-drivers=v3d,vc4,kmsro` into /usr/local for the cluster only
+  (`LD_LIBRARY_PATH`/`LIBGL_DRIVERS_PATH` in the launcher; ~1 h build on the
+  Pi, reversible) ≈ −0.8 s; or a generated stub libLLVM exporting the symbols
+  libgallium references (hack, same gain, abort() if ever called). Next in
+  size: Qt libs 31 MB, PySide modules 16 MB, stdlib 13 MB (337 small .pyc) —
+  all needed.
+- **Still open (not the SD):** (a) **trimmed initramfs — IN PROGRESS, paused
+  2026-10-05 evening.** `tools/pi/build_small_initrd.sh` builds it (7.5 MB /
+  6 modules vs 14.5 MB / 389: mmc/sdhci/ext4/usb are built-in, only `overlay`
+  is a module) and stages `initrd-small.img` + `tryboot.txt` on the FAT
+  partition for a one-shot `sudo reboot '0 tryboot'` test — a hung boot is
+  fixed by a power cycle (flag clears, config.txt wins), proven live: the
+  FIRST attempt hung because under overlayroot the fsck hook omits
+  `/sbin/fsck`+`logsave` (script now forces them); the owner power-cycled
+  and the stock boot came back untouched. **State left on the Pi: the fixed
+  image and tryboot.txt are staged on FAT (inert — normal boots ignore
+  tryboot.txt) but the fixed image has NOT been tryboot-tested yet.** Next
+  session: `sudo reboot '0 tryboot'` with the owner able to power-cycle,
+  check `/proc/device-tree/chosen/bootloader/tryboot` = 1 + health + kernel
+  time + `[boot] first frame`; if good, point config.txt's `initramfs` line
+  at initrd-small.img (keep initrd.img as fallback). Expected −0.5–1 s off
+  the 2.65 s kernel stage (1.75 s of it is the initramfs: card detect 1.6 s,
+  root mount 2.4–2.5 s, systemd 2.9 s). Also worth a tryboot-style test via
+  a separate `cmdline=` file: `fsck.mode=skip` (the lower root is never
+  written under overlayroot, so the per-boot e2fsck buys nothing).
+  (b) EEPROM `BOOT_UART=0` (bootloader
+  serial logging; needs a stopwatch to prove). (c) Hardware: A2-class card
+  (2–3× random reads) or NVMe HAT (cold penalty gone, kernel loads faster
+  too — first frame ≈ 5–6 s).
+- 2026-10-05 the Pi was found running **writable** (no overlayroot token after
+  a `--no-ro` session on 2026-09-29) — the deploy that ended this work put it
+  back read-only. Check `./deploy.sh --status` at the start of a session.
 
 ## The display panel (verified on the Pi 2026-07-29)
 
@@ -383,6 +488,81 @@ was cycled back to stock. Rebuild from these notes:
   owner rejected touch input (fingerprints on the display). **Live-verified 2026-07-30** —
   the owner fired it 6 times in a row on the real stalk (first tries were rapid flicks,
   which correctly did NOT fire; flash-then-hold fired every time).
+- **Order (owner's, 2026-12-26):** mascot → turbo → street → detail → map → cockpit →
+  mascot (`decisions.LAYOUT_NAMES`). **The dash boots into the first one** (`mascot`;
+  `STARTUP_LAYOUT` defaults to `LAYOUT_NAMES[0]` — it used to be a hard-coded "street")
+  unless `LAYOUT=<name>` in the launcher env picks another. Main.qml's carousel is
+  n-slot and each `LayoutSlot { name: ... }` finds its place by name — a new layout is
+  a LAYOUT_NAMES entry + a slot, and reordering is a one-line edit of the list (nothing
+  in QML or Python depends on a layout's index; `MediaToast` and friends go by
+  `sensors.layout_name`).
+
+## The turbo layouts (`turbo` / `cockpit`, 2026-10-22 — NOT deployed yet)
+
+- Ported from the owner's Claude Design mockups **"Turbo Dash"** (grid race dash:
+  16-segment shift light, alert banner, GEAR | RPM+SPEED | BOOST/LAMBDA | six channel
+  tiles → `qml/TurboLayout.qml`) and **"Turbo Dash Cockpit"** (twin 270° dials, gear+rpm
+  / boost, around speed + lambda pill + 3x2 tiles → `qml/CockpitLayout.qml` +
+  `qml/CockpitDial.qml`). The mockup bundle (HTML + inline JS, "Industry" design
+  system) isn't in the repo; everything needed from it is in the code + here.
+  Ported at one design pixel per screen pixel (text placed on baselines computed from
+  the mockup CSS: Barlow ascent 1.0 em / descent 0.2 em); verified against the mockup
+  re-rendered in headless Chrome at the same sensor values — ink boxes within ±1 px.
+- **Top band y 0..72 belongs to the global overlays** (wifi, tell-tale row, clock —
+  Main.qml draws them over every layout); the mockups had none, so both are re-fit
+  vertically: turbo rows at 72/132/184 (main grid 536 px instead of 600, type sizes
+  kept), cockpit centre column from y 80 with 16 px gaps (was 22) and the dials
+  re-centred on it.
+- **Tile colours + the banner = `decisions.channel_levels` / `alert_banner`** (bridge
+  `levels`, `alert_level`, `alert_text`), built ONLY from the existing tell-tale /
+  readout thresholds: a tile is red exactly when the cluster already shows that channel
+  red (TEMP/OIL/EGT pills, lean; boost >1.32 and battery <11.5 V like the detail tiles)
+  and amber only where it already shows amber (rich, IAT >58) — scenario-checked pill ⇔
+  tile both ways. NOT the ALARM_* tier: `compute_alarms` has had no caller since the
+  bottom banner went, and its oil rule (>1500 rpm & <1.0 bar) isn't nested with the
+  pill's, so tiering on it contradicted the pills. The mockups' numbers (1.75 bar, AFR
+  12.6, 108 °C, ...) were demo values and are NOT used either. Zero oil/battery = no
+  sender, never alarms; no low-voltage alarm while cranking (0 < rpm ≤ 500); everything
+  OK while CAN is stale. Banner entries go worst-first (`ALERT_ORDER`: oil, coolant,
+  EGT, lambda, boost, battery, IAT) — the cockpit's pill fits only 2–3 before eliding.
+  Open for the owner: **fuel pressure has no threshold** (the mockup's "base + boost"
+  rising-rate check needs the car's real base pressure), and EGT goes red at 750 °C
+  (same open question as the probe location — on the bench demo every pull shows
+  CRITICAL EGT).
+- The banner/pill doubles as the **now-playing slot** when calm (an alert wins it);
+  the global MediaToast hides on map/turbo/cockpit (`MediaToast.ownSlot`).
+- **The shift point is one constant now:** `decisions.SHIFT_RPM` (6000) /
+  `SHIFT_LIGHT_START_RPM` (3500) via `sensors.thr.shift_rpm` / `shift_start_rpm` — the
+  street SHIFT!, the detail LEDs and both turbo layouts read it (the mockups' 6500/4000
+  were editable defaults). Turbo bar / cockpit dial scale = ceil((shift+1000)/1000)*1000.
+- Fonts: **Barlow Condensed** (Regular 400 + SemiBold 600) and **Barlow** (Regular 400 +
+  Medium 500), SIL OFL (`fonts/Barlow-OFL.txt`, from github.com/google/fonts). Unlike
+  Compagnon their weights are labelled right — one family each; pick the face with
+  `font.weight` (Font.Normal/Font.DemiBold, Font.Normal/Font.Medium), never
+  `font.bold`. Numerals use `font.features: ({ "tnum": 1 })` (Qt ≥ 6.6).
+- Colours `turbo*`/`cockpit*` in theme.py + Theme.qml (the mockup's oklch warn/crit
+  converted: #fab72a / #ee343b). Status colours (warn/crit fills, lit shift segments,
+  banner, crit frame) stay full-brightness at night; the rest goes through `d()` — and
+  text ON a status fill is undimmed white/ink (dimmed paper vanished on the red).
+- The cockpit dial numerals never showed in the mockup's own preview (an export bug:
+  `<sc-for>` inside `<svg>` doesn't render) but its code specifies them, so they're
+  drawn. If the owner prefers the bare arcs they previewed, drop the Repeater in
+  CockpitDial.qml.
+- Boot self-test (not in the mockups; every other layout sweeps): rpm bar + shift light
+  / both arcs, on `sensors.intro` timing, only in a slot on screen at boot. Each layout
+  keeps its own `introDone` flag. **Traps:** a binding on a SequentialAnimation's
+  `running` sticks in a slot hidden at boot (Qt flips it during creation without a
+  change signal), and the bridge's first tick emits `liveChanged` with live still false.
+- Demo drive now sets `gear_label` (N → 1 → 1..3 through the pull → 5 → 4/2/N);
+  `DemoFeed.reset` puts "N" back.
+- **Verified on the Mac only** (the Pi was off): offscreen + real-window renders of every
+  scenario, 60–96 fps in a window. Still to check on the Pi: frame rate with two more
+  layouts' bindings live in hidden slots, the cockpit's full-screen gradient Shape, and
+  how the 400 px / 260 px distance-field numerals look at 1:1 — if soft, try
+  `renderType: Text.CurveRendering` (Qt 6.7+) on those Texts. After the first deploy,
+  regenerate `tools/pi/prefetch.list` (the Barlow fonts and new QML aren't in it). Harness gotcha: the
+  offscreen software renderer redraws the cockpit's gradient very slowly (~10x real
+  time) — use `--window` for animated cockpit captures.
 
 ## In-flight / TODO
 
@@ -426,14 +606,15 @@ was cycled back to stock. Rebuild from these notes:
   feeds a timing curve too (and battery / fuel pressure / ethanol now).
 - **Pre-drive review 2026-09-26 (6 parallel review agents over the whole repo;
   everything below ships together with the ignition tile):**
-  - **CAN dropout policy** (`decisions.acc_active/can_stale/demo_allowed`):
-    once CAN has been seen this boot, silence >3 s is a *dropout* — the
-    engine readouts blank (StatTiles show "—", bridge mirrors CAN floats at
-    their defaults via `_CAN_FLOATS`, gear "N", engine-derived pills off, no
-    lambda verdict) and the gauges stay up; ACC/media only after
-    `CAN_LOSS_GRACE` = 10 s (so the media screen appears 10 s after engine-off
-    at ACC — owner not yet asked about that number). Before: a >3 s CANable flap
-    dropped the driving dash into the media screen. **The demo drive is gated
+  - **ACC = ignition wire ONLY** (`decisions.acc_active`, owner's call
+    2026-09-29 once `IGNITION=19` was verified): key off → media screen at
+    once, key on → gauges; CAN is no longer a fallback (a broken ignition
+    wire = media screen while driving). The bridge logs `[acc] ...` on every
+    switch. **CAN dropout** (`decisions.can_stale`): once CAN has been seen
+    this boot, silence >3 s blanks the engine readouts (StatTiles show "—",
+    bridge mirrors CAN floats at their defaults via `_CAN_FLOATS`, gear "N",
+    engine-derived pills off, no lambda verdict) while the gauges stay up.
+    **The demo drive is gated
     on "CAN never seen this boot AND ignition line off"** — it used to start on
     the car after any 3 s CAN loss once the ignition pin is wired. Bench
     behaviour (no CAN ever) is unchanged. The street micro-grid shows zeros
@@ -541,8 +722,9 @@ was cycled back to stock. Rebuild from these notes:
     — owned by lucas so plain scp works — saves/states on the FAT
     `/boot/firmware/retroarch/` so they survive overlayroot, installs the
     launcher). NOTE: `./deploy.sh` does NOT refresh the installed launcher
-    copy in /usr/local/bin — rerun setup_gamemode.sh (or `sudo install -m 755
-    tools/pi/start-can-cluster.sh /usr/local/bin/`) after changing it.
+    copy in /usr/local/bin — rerun `tools/pi/setup_fastboot.sh` (installs the
+    launcher + the unit file; setup_gamemode.sh also installs the launcher)
+    after changing it.
   - **Verified live on the bench (2026-08-10):** RetroArch finds card1 +
     the native 1920×720@60 mode by itself; handoff → RetroArch → unplug →
     cluster loop ran end-to-end first with `tools/pi/virtual_pad.py` (uinput
@@ -570,7 +752,17 @@ was cycled back to stock. Rebuild from these notes:
   still pending owner eyes-on-screen.
 - **GPIO pin map is being discovered** by the owner via `./logs.sh gpio` (toggle a switch, see
   which GPIO logs `-> ON`). Known: `HIGH_BEAM=6, LEFT_INDICATOR=21, RIGHT_INDICATOR=16, CHOKE=13,
-  PARKING_BRAKE=5`; `D=19, E=26` still unknown; the old `B=20` was renamed `IGNITION` for the
+  PARKING_BRAKE=5`; **`IGNITION=19`** (old D — journal 2026-09-29: ON from key-on
+  through cranking/idle, off at key-off; the earlier `B=20` guess was wrong);
+  `ALTERNATOR=20` (old B — a ready-made PC817 module, input ground-referenced, sensing
+  D+ on the alternator side of the 33 Ω excitation resistor, so raw ON = charging;
+  it is in `INVERTED` so the field/BATT pill mean "not charging" — lit with key on /
+  engine off, verified 2026-09-29. **Whether it goes OUT once the alternator charges
+  is NOT yet verified** (engine never run during the test); if it stays lit while
+  driving, the module isn't seeing D+ high — put its input across the 33 Ω instead);
+  `PARKING_BRAKE` is in `INVERTED` (read backwards on the car, 2026-09-29);
+  `FAN=26` (old E, reserved for the fan-relay coil sense — see the FTCAN fan note; not
+  wired yet); the old `B=20` was renamed `IGNITION` for the
   ECU-line sense (see the ACC entry below — if the wire lands on D/E instead, rename that one). `PARKING_BRAKE` → BRAKE pill, `HIGH_BEAM` →
   HIGH pill, `CHOKE` → BOOSTER pill, indicators → ◄ ► arrows. **CHOKE is active-high** — it's in
   `gpio_helper.INVERTED`, so its reading is inverted vs. the active-low default of the other pins.
@@ -675,9 +867,11 @@ was cycled back to stock. Rebuild from these notes:
 
 ## The UI (QML build, 2026-08-04; the only build since 2026-08-07)
 
-A Qt Quick cluster — four layouts (street / detail / map / mascot), tell-tales incl. bulb check,
+A Qt Quick cluster — six layouts (mascot / turbo / street / detail / map / cockpit, in
+carousel order — see "The mascot layout" and "The turbo layouts"), tell-tales incl. bulb check,
 intro sweeps, demo mode, flash-and-hold gesture. (There is no bottom alarm banner —
-removed 2026-08-05, owner's call — the critical alarms blink in the tell-tale row. The
+removed 2026-08-05, owner's call — the critical alarms blink in the tell-tale row; the
+owner's own turbo mockups brought a top alert banner back for those two layouts only. The
 map HUD has no coords readout, and shows the top-left NowPlaying.) **DEPLOYED
 2026-08-06: it is the car's boot service** (installed by `tools/pi/make_permanent.sh`;
 launcher env: eglfs + `tools/pi/eglfs_kms.json` → /dev/dri/card1, `QSG_RENDER_LOOP=basic`,

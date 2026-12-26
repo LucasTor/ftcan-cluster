@@ -26,7 +26,7 @@ NAMES = {
     0x000D: "WheelSpd_RF", 0x000E: "WheelSpd_LR", 0x000F: "WheelSpd_RR",
     0x0010: "DriveshaftRPM", 0x0011: "Gear", 0x0042: "RPM", 0x0047: "IgnTiming",
     0x0048: "2StepSignal",
-    0x004D: "EletroFan",
+    0x004D: "EletroFan(always1)", 0x0152: "OutputsBitmask", 0x0153: "DayNight",
     0x021C: "Ethanol%",   # Fuel Ethanol Percentage (% x0.1), FTCAN rev 043 / 2026
 }
 

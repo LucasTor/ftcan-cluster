@@ -21,8 +21,8 @@ Item {
     // rpm scale: same numbers as the street gauge / the detail LEDs
     readonly property real maxRpm: sensors.dial.maxRpm
     readonly property real redlineRpm: 5500
-    readonly property real shiftRpm: 6000
-    readonly property real ledStart: 3500
+    readonly property real shiftRpm: sensors.thr.shift_rpm        // 6000
+    readonly property real ledStart: sensors.thr.shift_start_rpm  // 3500
     readonly property real rpm: showing ? sensors.rpm : 0
     readonly property bool shifting: rpm >= shiftRpm
 

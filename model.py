@@ -24,6 +24,11 @@ class IoState:
     # ACC): live = the car is ON, show gauges; dead = ACC-only, the cluster
     # drops into the media screen / game mode (see decisions.acc_active).
     ignition: bool = False
+    # Alternator warning-lamp line: True = not charging (lights the BATT
+    # tell-tale exactly like the original bulb: on at key-on, off once the
+    # alternator excites, on again if it fails).
+    alternator: bool = False
+    fan: bool = False            # radiator-fan relay coil line (True = fan on)
 
     def update(self, values):
         """Merge a ``{pin_name: bool}`` mapping; unknown pins are ignored."""

@@ -28,8 +28,8 @@ Rectangle {
     // Layouts ride an infinite vertical carousel. carouselPos is a continuous
     // position that only ever advances, so every switch — including the
     // last -> 0 wrap — slides up; each slot sits at its wrapped offset in
-    // (-n/2, +n/2] screen-heights from the animated position (n = number of
-    // layouts), and the slot that jumps from one side to the other does so
+    // (-n/2, +n/2] screen-heights from the animated position (n = layout
+    // count), and the slot that jumps from one side to the other does so
     // fully off-screen.
     // Off-screen slots stop rendering entirely — the hidden map must not
     // paint. Slides only animate once live (no strip settling during boot).
@@ -37,9 +37,9 @@ Rectangle {
     // it. Assign absolutely, never increment carouselPos — mid-animation it
     // reads back as the fractional in-flight value, and a fast second switch
     // would bake that fraction in (layouts settling cut in half).
-    readonly property int layoutCount: sensors.layout_count   // = slots below
     property real carouselPos: 0
     property int carouselTarget: 0
+    readonly property int layoutCount: sensors.layout_names.length
     property int _lastActive: 0
     Component.onCompleted: {
         carouselTarget = sensors.active_layout
@@ -61,8 +61,10 @@ Rectangle {
         NumberAnimation { duration: 600; easing.type: Easing.OutCubic }
     }
 
+    // each slot finds its place in the carousel by name (decisions.LAYOUT_NAMES)
     component LayoutSlot: Item {
-        property int index: 0
+        property string name
+        readonly property int index: sensors.layout_names.indexOf(name)
         width: root.width
         height: root.height
         // clip: the map projects road geometry ~160px past its slot bottom
@@ -77,10 +79,12 @@ Rectangle {
         y: rel * root.height
         visible: y > -root.height && y < root.height
     }
-    LayoutSlot { index: 0; StreetLayout {} }
-    LayoutSlot { index: 1; DetailLayout {} }
-    LayoutSlot { index: 2; MapLayout {} }
-    LayoutSlot { index: 3; MascotLayout {} }
+    LayoutSlot { name: "mascot"; MascotLayout {} }
+    LayoutSlot { name: "turbo"; TurboLayout {} }
+    LayoutSlot { name: "street"; StreetLayout {} }
+    LayoutSlot { name: "detail"; DetailLayout {} }
+    LayoutSlot { name: "map"; MapLayout {} }
+    LayoutSlot { name: "cockpit"; CockpitLayout {} }
 
     // night mode is palette-level: Theme dims informational colours in place
     // (no veil), so tell-tales and alarms stay full-brightness at night

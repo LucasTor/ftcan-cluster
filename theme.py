@@ -68,10 +68,43 @@ GAUGE_CENTER = (0.949, 0.957, 0.973, 1.0)  # #f2f4f8 centre digit
 GAUGE_SUB = (0.353, 0.651, 0.918, 0.85)    # SPEED / RPM sub-label (accent)
 GAUGE_UNIT = (0.353, 0.651, 0.918, 0.40)   # km/h / x1000 unit (faint accent)
 
+# --- Turbo layouts (qml/TurboLayout.qml grid dash, qml/CockpitLayout.qml
+# twin dials) — ported from the owner's "Turbo Dash" Claude Design mockups
+# (Industry design system: steel-blue accent ramp on near-black). Status
+# colours (warn/crit fills, the shift light) stay full-brightness at night
+# like the tell-tales; everything informational dims.
+TURBO_BG = (0.0275, 0.0353, 0.0431, 1.0)      # #07090b grid-dash page
+TURBO_PAPER = (0.949, 0.949, 0.953, 1.0)      # #f2f2f3 values
+TURBO_INK = (0.1137, 0.1216, 0.1255, 1.0)     # #1d1f20 text on the amber fill
+TURBO_ON_CRIT = (1.0, 1.0, 1.0, 1.0)          # text on the red fill
+TURBO_LABEL = (0.5804, 0.7373, 0.8902, 1.0)   # #94bce3 labels / units (accent-400)
+TURBO_STEEL = (0.4549, 0.6157, 0.7686, 1.0)   # #749dc4 bars (accent-500)
+TURBO_SHIFT = (0.4549, 0.6157, 0.7686, 1.0)   # same steel, undimmed: shift segments
+TURBO_WARN = (0.9804, 0.7176, 0.1647, 1.0)    # #fab72a = oklch(0.82 0.16 80)
+TURBO_CRIT = (0.9333, 0.2039, 0.2314, 1.0)    # #ee343b = oklch(0.62 0.22 25)
+TURBO_HAIRLINE = (0.949, 0.949, 0.953, 0.10)  # cell dividers
+TURBO_OUTLINE = (0.949, 0.949, 0.953, 0.30)   # bar outlines
+TURBO_TICK = (0.949, 0.949, 0.953, 0.35)      # rpm-bar tick lines
+TURBO_SEG_OFF = (0.949, 0.949, 0.953, 0.04)   # unlit shift segment
+TURBO_SEG_EDGE = (0.949, 0.949, 0.953, 0.18)  # shift segment outline
+COCKPIT_BG_CORE = (0.051, 0.0863, 0.1255, 1.0)    # #0d1620 radial glow centre
+COCKPIT_BG_EDGE = (0.0196, 0.0275, 0.0392, 1.0)   # #05070a page edge
+COCKPIT_CARD = (0.949, 0.949, 0.953, 0.045)   # tile / pill fill
+COCKPIT_TRACK = (0.949, 0.949, 0.953, 0.07)   # dial track
+COCKPIT_ZONE = (0.8627, 0.2353, 0.1961, 0.55)  # dial red zone
+COCKPIT_TICK = (0.949, 0.949, 0.953, 0.55)    # dial numerals
+COCKPIT_PEAK = (0.949, 0.949, 0.953, 0.60)    # boost-dial PEAK line
+
 # fonts (paths relative to the repo root)
 FONT_MONO = "fonts/ShareTechMono-Regular.ttf"   # labels / units
 FONT_LIGHT = "fonts/Compagnon-Light.otf"        # big numerals (light weight)
 FONT_ICONS = "fonts/materialdesignicons-webfont.ttf"  # tell-tale glyphs (MDI)
+# turbo layouts (SIL OFL, fonts/Barlow-OFL.txt): Barlow Condensed 400 + 600
+# for numerals/headings, Barlow 400 + 500 for the cockpit's labels
+FONT_CONDENSED = "fonts/BarlowCondensed-SemiBold.ttf"
+FONT_CONDENSED_REGULAR = "fonts/BarlowCondensed-Regular.ttf"
+FONT_BARLOW = "fonts/Barlow-Medium.ttf"
+FONT_BARLOW_REGULAR = "fonts/Barlow-Regular.ttf"
 
 # --- Window ---
 WINDOW_WIDTH = 1920

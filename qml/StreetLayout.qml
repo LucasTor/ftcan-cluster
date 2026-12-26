@@ -23,7 +23,7 @@ Item {
         labelMap: ({1000: "1", 2000: "2", 3000: "3", 4000: "4",
                     5000: "5", 6000: "6", 7000: "7", 8000: "8"})
         value: sensors.rpm
-        shift: sensors.rpm >= 6000
+        shift: sensors.rpm >= sensors.thr.shift_rpm
     }
 
     CenterInfo {}

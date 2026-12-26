@@ -1,0 +1,25 @@
+# can-cluster.service — the gauge cluster as the Pi's boot service.
+# Installed to /etc/systemd/system/ by tools/pi/setup_fastboot.sh (and
+# make_permanent.sh). Edit here, then rerun that script in a --no-ro window.
+[Unit]
+Description=CAN Cluster (QML gauge cluster)
+# Start as soon as the base system is up. The old `After=multi-user.target`
+# made the cluster wait for the bluetooth→bluealsa chain, logind, networking
+# and ssh (~0.5 s later, and then compete with them for CPU during Qt's cold
+# start). Nothing here needs them: every reader thread retries until can0, the
+# GPS tty or bluetoothd shows up. The KMS device is the one real dependency.
+After=basic.target dev-dri-card1.device
+Wants=dev-dri-card1.device
+
+[Service]
+Type=simple
+WorkingDirectory=/home/lucas/can-cluster
+ExecStart=/usr/local/bin/start-can-cluster.sh
+Restart=on-failure
+StandardOutput=journal
+StandardError=journal
+Environment=PYTHONUNBUFFERED=1
+TimeoutStopSec=1s
+
+[Install]
+WantedBy=multi-user.target

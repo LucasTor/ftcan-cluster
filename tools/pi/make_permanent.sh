@@ -123,6 +123,8 @@ L=/usr/local/bin/start-can-cluster.sh
 # the launcher lives in the repo (game-mode loop included; REPO defaults to
 # /home/lucas/can-cluster inside it)
 install -m 755 "$REPO/tools/pi/start-can-cluster.sh" "$L"
+install -m 644 "$REPO/tools/pi/can-cluster.service" /etc/systemd/system/can-cluster.service
+systemctl daemon-reload
 systemctl restart can-cluster.service
 sleep 6
 systemctl is-active can-cluster.service >/dev/null \
