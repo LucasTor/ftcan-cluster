@@ -5,21 +5,31 @@ owner's own files from mascot/ (see mascot/README.md), resolved ONCE at
 startup -- restart the app after changing them. Two kinds:
 
   stills  one image per mood: neutral.* / happy.* / alert.*
-  clip    one animated file: mascot.webp or mascot.gif, else any other
-          .gif in the folder. Its rest frame is shown off boost and the pose
-          then follows the boost through the clip, the boost frame being
-          reached at decisions.MASCOT_POSE_FULL_BAR (decisions.MascotPose
-          picks the frame; the clip's own timing only limits how fast the
-          slot may run through the frames). A clip replaces the neutral and
-          happy stills; alert.* still applies. Optional tuning (which
-          frames, speed, crop) lives next to it in mascot/mascot.json.
+  clip    one file holding the frames: mascot.png (a film strip: the
+          frames side by side in one PNG), mascot.webp or mascot.gif (an
+          animation), else any other .gif in the folder. Its rest frame is
+          shown off boost and the pose then follows the boost through the
+          clip, the boost frame being reached at
+          decisions.MASCOT_POSE_FULL_BAR (decisions.MascotPose picks the
+          frame; the clip's own timing only limits how fast the slot may run
+          through the frames). A clip replaces the neutral and happy stills;
+          alert.* still applies. Optional tuning (which frames, speed, crop)
+          lives next to it in mascot/mascot.json.
 
-Decoding is Qt's own (QImageReader; the GIF and WebP plugins ship inside
-PySide6-Essentials, the Pi's aarch64 wheel included). A clip is cut into
-frames here, once, on the GUI thread before the scene loads: cropped, scaled
-and -- unless it has a transparent background -- masked to a round medallion
-that sits inside the boost ring. QML then only flips between ready-made
-textures (image://mascot/<n>), so playback decodes nothing.
+Decoding is Qt's own (QImageReader). WHAT THE PI CAN READ: PNG always (the
+decoder is inside QtGui itself) and GIF (its plugin needs nothing else).
+NOT WebP: the aarch64 PySide6-Essentials 6.7.3 wheel does carry libqwebp.so,
+but that plugin is linked against the system's libwebp.so.6, and Debian 12
+only has libwebp.so.7 -- it cannot load on the Pi (the wheel's x86_64 and
+macOS builds have libwebp built in, so a WebP that plays on the desk shows
+the placeholder in the car). Hence the PNG strip: full alpha, exact colours,
+and a decoder that is there whenever the app runs at all.
+
+A clip is cut into frames here, once, on the GUI thread before the scene
+loads: cropped, scaled and -- unless it has a transparent background --
+masked to a round medallion that sits inside the boost ring. QML then only
+flips between ready-made textures (image://mascot/<n>), so playback decodes
+nothing.
 """
 import json
 import math
@@ -37,10 +47,12 @@ MASCOT_DIR = os.environ.get("MASCOT_DIR") or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "mascot")
 # still formats, in order of preference when a mood has several files
 STILL_EXTS = (".png", ".svg", ".webp", ".jpg", ".jpeg", ".gif")
-# animated formats Qt decodes frame by frame. WebP first: it carries a real
-# alpha channel (a cut-out character), GIF only on/off transparency
-CLIP_EXTS = (".webp", ".gif")
-CLIP_NAME = "mascot"            # mascot.webp / mascot.gif win over any other
+# what a clip can be, in order of preference: the PNG strip (the one format
+# every build of Qt reads, see above), then the animations Qt decodes frame
+# by frame -- WebP before GIF, which only has on/off transparency
+CLIP_EXTS = (".png", ".webp", ".gif")
+CLIP_NAME = "mascot"            # mascot.* wins over any other file
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 CONFIG_NAME = "mascot.json"
 PROVIDER_ID = "mascot"          # image://mascot/<frame number>
 
@@ -49,6 +61,12 @@ MAX_FRAMES = 72       # a longer clip is thinned evenly (memory: <1 MB a frame)
 CUT_BUDGET_S = 2.0    # a clip too heavy to cut in this time is cut short
                       # (the frames cut so far are the clip): the dash must
                       # never wait on artwork at boot
+# A strip is one picture and is decoded in one go, which no budget can
+# interrupt, so its size is checked first (72 frames of 500 px are 18 MP)
+MAX_STRIP_PX = 40_000_000
+# A strip has no timing of its own: unless mascot.json sets "fps", the slot
+# may run from the rest pose to the boost pose in this long
+STRIP_TRAVEL_S = 0.58
 # A frame delay of 10 ms or less means "unset" -- GIF tools write 0 or 1
 # hundredths for "as fast as possible" -- and plays at 10 fps, in browsers
 # and in Qt's GIF reader alike. Real durations start above that: 16-17 ms a
@@ -60,6 +78,8 @@ CLIP_DEFAULTS = {
     "rest": 0,            # frame shown off boost
     "boost": -1,          # frame at full boost (negative = from the end)
     "fps": 0.0,           # source frames per second; 0 = the clip's own timing
+    "frames": 0,          # strip only: how many frames it holds; 0 = its
+                          # frames are square (count = long side / short side)
     "shape": "auto",      # "circle" medallion, "full" frame, or "auto":
                           # full for a transparent background, else circle
     "focus": (0.5, 0.5),  # centre of the crop, 0..1 across the frame
@@ -104,6 +124,9 @@ def clip_config(raw):
     v = raw.get("fps")
     if _number(v) and 0 < v <= 120:
         cfg["fps"] = float(v)
+    v = raw.get("frames")
+    if isinstance(v, int) and not isinstance(v, bool) and 2 <= v <= 10000:
+        cfg["frames"] = v
     if raw.get("shape") in ("auto", "circle", "full"):
         cfg["shape"] = raw["shape"]
     v = raw.get("focus")
@@ -136,6 +159,28 @@ def frame_plan(count, rest, boost, limit=MAX_FRAMES):
         last = len(plan) - 1
         plan = [plan[round(i * last / (limit - 1))] for i in range(limit)]
     return plan
+
+
+def strip_cells(w, h, frames=0):
+    """How a w x h film strip divides into frames: (count, across).
+
+    The frames lie along the picture's longer side, left to right (across)
+    or top to bottom. They are square unless `frames` says how many there
+    are. Raises ClipError when the picture does not divide evenly.
+    """
+    across = w >= h
+    long_, short = (w, h) if across else (h, w)
+    if frames:
+        if long_ % frames:
+            raise ClipError(f"a {w}x{h} strip does not divide into the "
+                            f"{frames} frames {CONFIG_NAME} names")
+        return frames, across
+    if long_ % short:
+        raise ClipError(
+            f"a {w}x{h} strip does not divide into square frames: make its "
+            f'long side a multiple of {short}, or name the count in '
+            f'{CONFIG_NAME} ("frames")')
+    return long_ // short, across
 
 
 def frame_delay(ms):
@@ -199,24 +244,30 @@ def find_stills(folder):
     return art
 
 
-def find_clip(folder):
-    """Path of the animated clip, or "": mascot.webp / mascot.gif, else the
-    first other .gif by name (a file named after a mood is that mood's
-    still, never the clip)."""
+def find_clips(folder):
+    """Paths that may hold the clip, best first: mascot.png / mascot.webp /
+    mascot.gif, then every other .gif by name (a file named after a mood is
+    that mood's still, never the clip; hidden files are nobody's artwork).
+    The first one that loads is the clip."""
     named, others = [], []
     for name in _listing(folder):
         stem, ext = os.path.splitext(name)
         stem, ext = stem.lower(), ext.lower()
         if ext not in CLIP_EXTS or stem in MASCOT_MOODS \
+                or name.startswith(".") \
                 or not os.path.isfile(os.path.join(folder, name)):
             continue
         if stem == CLIP_NAME:
             named.append((CLIP_EXTS.index(ext), name))
         elif ext == ".gif":
             others.append(name)
-    if named:
-        return os.path.join(folder, min(named)[1])
-    return os.path.join(folder, others[0]) if others else ""
+    return [os.path.join(folder, n)
+            for n in [name for _, name in sorted(named)] + others]
+
+
+def find_clip(folder):
+    """The first candidate of find_clips(), or ""."""
+    return next(iter(find_clips(folder)), "")
 
 
 def read_config(folder):
@@ -267,9 +318,87 @@ def cut_frame(img, cfg, round_):
     return disc
 
 
+def _head(path, n=16):
+    try:
+        with open(path, "rb") as f:
+            return f.read(n)
+    except OSError:
+        return b""
+
+
+def _reads(fmt):
+    """True when this build of Qt can decode the image format `fmt`."""
+    return fmt in (bytes(f).lower() for f in QImageReader.supportedImageFormats())
+
+
 def load_clip(path, cfg, budget_s=CUT_BUDGET_S):
     """Cut the clip. Returns (frames ordered rest -> boost, fps, round), at
     least two frames; raises ClipError when the file holds no usable clip.
+    What the file IS goes by its content, not its name: a PNG is a film
+    strip (load_strip), anything else an animation (load_animation)."""
+    if _head(path).startswith(PNG_MAGIC):
+        return load_strip(path, cfg, budget_s)
+    return load_animation(path, cfg, budget_s)
+
+
+def load_strip(path, cfg, budget_s=CUT_BUDGET_S):
+    """load_clip() for a film strip: one PNG with the frames side by side
+    (or stacked), rest pose first. The picture is decoded whole, then each
+    planned frame is cut out of it; the budget covers the cutting."""
+    t0 = time.monotonic()
+    reader = QImageReader(path)
+    reader.setDecideFormatFromContent(True)
+    size = reader.size()
+    w, h = size.width(), size.height()
+    if w < 1 or h < 1:
+        raise ClipError("not a picture Qt can decode")
+    count, across = strip_cells(w, h, cfg["frames"])
+    plan = frame_plan(count, cfg["rest"], cfg["boost"])
+    if len(plan) < 2:
+        raise ClipError(
+            "a single frame is not a clip (a still picture is named "
+            "neutral.* / happy.*; a strip holds its frames side by side)"
+            if count < 2 else
+            f"{CONFIG_NAME} makes rest and boost the same frame")
+    if w * h > MAX_STRIP_PX:
+        raise ClipError(
+            f"a {w}x{h} strip is too big to read at boot (over "
+            f"{MAX_STRIP_PX // 1_000_000} megapixels): {FRAME_PX} px a "
+            "frame is all the slot shows")
+    sheet = reader.read()
+    if sheet.isNull():
+        raise ClipError(f"not a picture Qt can decode ({reader.errorString()})")
+    cw, ch = (w // count, h) if across else (w, h // count)
+
+    def cell(n):
+        return sheet.copy(QRect(n * cw, 0, cw, ch) if across
+                          else QRect(0, n * ch, cw, ch))
+
+    round_ = cfg["shape"] == "circle" or (
+        cfg["shape"] == "auto" and not _see_through(cell(0)))
+    frames = []
+    for n in plan:
+        if frames and time.monotonic() - t0 > budget_s:
+            break
+        frames.append(cut_frame(cell(n), cfg, round_))
+    if len(frames) < len(plan):
+        got = f"{budget_s:g} s got through {len(frames)} of {len(plan)} frames"
+        if len(frames) < 2:
+            raise ClipError(f"too heavy to cut at boot ({got}, not as far "
+                            "as a rest pose and one more): shrink or trim it")
+        _say(f"[mascot] {os.path.basename(path)} is too heavy to cut at boot "
+             f"({got}): using {len(frames)} of the {len(plan)} planned "
+             "frames, so it stops short of its boost pose -- shrink or trim it")
+    kept = plan[:len(frames)]
+    if cfg["fps"] > 0:
+        fps = clip_fps([], kept, cfg["fps"])
+    else:
+        fps = (len(kept) - 1) / STRIP_TRAVEL_S
+    return frames, fps, round_
+
+
+def load_animation(path, cfg, budget_s=CUT_BUDGET_S):
+    """load_clip() for an animated file (WebP, GIF).
 
     GIF frames build on one another, so the file is decoded front to back,
     as far as the last planned frame, and only the planned frames are kept,
@@ -308,6 +437,11 @@ def load_clip(path, cfg, budget_s=CUT_BUDGET_S):
             break
         count = len(delays)         # the file ends early: plan on what it has
     if not delays:
+        if _head(path)[8:12] == b"WEBP" and not _reads(b"webp"):
+            raise ClipError(
+                "this build of Qt cannot read WebP (on the Pi its plugin "
+                "needs libwebp.so.6, which Debian 12 does not have): pack "
+                "the clip as a PNG strip, mascot.png -- see mascot/README.md")
         raise ClipError("not an animation Qt can decode")
     if len(plan) < 2:
         raise ClipError(
@@ -366,22 +500,23 @@ class MascotArt:
 
     def _load(self, folder):
         self.stills = find_stills(folder)
-        path = find_clip(folder)
-        if not path:
+        paths = find_clips(folder)
+        cfg = read_config(folder) if paths else None
+        for path in paths:              # the first one that loads is the clip
+            name = os.path.basename(path)
+            t0 = time.monotonic()
+            try:
+                frames, fps, round_ = load_clip(path, cfg)
+            except ClipError as e:
+                _say(f"[mascot] not using {name}: {e}")
+                continue
+            self.frames, self.fps, self.round = frames, fps, round_
+            f = frames[0]
+            _say(f"[mascot] {name}: {len(frames)} frames "
+                 f"{f.width()}x{f.height()}, {fps:.1f} fps, "
+                 f"{'medallion' if round_ else 'full frame'}, cut in "
+                 f"{time.monotonic() - t0:.2f}s")
             return
-        name = os.path.basename(path)
-        t0 = time.monotonic()
-        try:
-            frames, fps, round_ = load_clip(path, read_config(folder))
-        except ClipError as e:
-            _say(f"[mascot] not using {name}: {e}")
-            return
-        self.frames, self.fps, self.round = frames, fps, round_
-        f = frames[0]
-        _say(f"[mascot] {name}: {len(frames)} frames "
-             f"{f.width()}x{f.height()}, {fps:.1f} fps, "
-             f"{'medallion' if round_ else 'full frame'}, cut in "
-             f"{time.monotonic() - t0:.2f}s")
 
     @property
     def clip(self):

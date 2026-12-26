@@ -210,10 +210,16 @@ deploy.
   takes files. The repo is public, so `.gitignore` excludes `mascot/*` except its README
   and `mascot.json`; `deploy.sh` rsyncs the working folder, so ignored files still reach
   the Pi. **Consequence: the artwork exists only in the owner's working copy — a fresh
-  clone shows the placeholder face until `mascot/mascot.webp` is put back.**) All of it is
+  clone shows the placeholder face until `mascot/mascot.png` is put back.**) All of it is
   resolved ONCE at startup by `mascot_art.py` (`MascotArt`; restart after changing files;
   `MASCOT_DIR` env overrides the folder for harnesses). Two kinds:
-  - **a clip** — `mascot/mascot.webp` (or `mascot.gif`, else any other `.gif`). Its frames
+  - **a clip** — `mascot/mascot.png`, **a PNG film strip** (all frames side by side in
+    one picture, square frames, rest pose first; 30 frames of 500 px = 15000×500), else
+    `mascot.webp` / `mascot.gif` (animations), else any other `.gif`: the candidates are
+    tried in that order and the first that loads is the clip
+    (`mascot_art.find_clips` / `load_clip`, which goes by the file's content: PNG =
+    strip, anything else = animation). **The strip exists because the Pi cannot read
+    WebP — see "Formats" below.** Its frames
     are decoded at startup on the GUI thread with `QImageReader`, cut to ≤ `FRAME_PX` 500
     and handed to QML by a `QQuickImageProvider` as `image://mascot/<n>`
     (`sensors.mascot_clip` = `{count, fps, round}`; count is 0 or at least 2);
@@ -222,7 +228,7 @@ deploy.
     Optional `mascot/mascot.json`: `rest`/`boost` (use part of a longer clip), `fps`,
     `shape`, `focus`, `zoom`. A clip with no transparency becomes a round medallion.
     The journal says what was loaded:
-    `[mascot] mascot.webp: 30 frames 500x500, 50.0 fps, full frame, cut in 0.11s`,
+    `[mascot] mascot.png: 30 frames 500x500, 50.0 fps, full frame, cut in 0.15s`,
     or why a file is not used: `[mascot] not using <file>: <reason>` (`ClipError`: not an
     animation, a single frame, `rest` == `boost`, too heavy to cut).
     **Loader rules (hardened after a code review, 2026-12-26):** a frame delay of 10 ms or
@@ -238,11 +244,30 @@ deploy.
     the dash from booting.
   - **stills** — `neutral.*`, `happy.*`, optional `alert.*` → the constant
     `sensors.mascot_art` map, cross-faded by mood. A clip replaces neutral/happy.
-  **Formats: the Pi's aarch64 PySide6-Essentials 6.7.3 wheel ships the GIF and WebP image
-  plugins** (`libqgif.so`, `libqwebp.so` — checked in the wheel's own file list, next to
-  the JPEG and SVG ones; an earlier version of this note claimed WebP needed Addons, which
-  was wrong). With no files a placeholder icon-font face is shown; a file that fails to
-  decode is skipped and logged.
+  **Formats — what the Pi's Qt can read (checked 2026-12-26 against the real
+  `PySide6_Essentials-6.7.3-cp39-abi3-manylinux_2_31_aarch64.whl`, ELF `NEEDED` of each
+  plugin): PNG always (libpng 1.6.44 is built into `libQt6Gui.so.6` itself) and GIF
+  (`libqgif.so` needs only Qt). NOT WebP and not TIFF: the wheel does ship
+  `libqwebp.so`, but the aarch64 build is a 40 kB shim linked against the SYSTEM's
+  `libwebp.so.6` / `libwebpdemux.so.2` / `libwebpmux.so.3` (and `libqtiff.so` against
+  `libtiff.so.5`); Debian 12 only has `libwebp.so.7` / `libtiff.so.6`, so the plugin
+  cannot load — which is exactly why `tools/pi/prefetch.list` (generated on the Pi from
+  the running app's maps) lists gif/icns/ico/jpeg/svg/tga/wbmp and no webp/tiff. The
+  x86_64 and macOS wheels have libwebp built in (their `libqwebp` is 0.5 / 1.1 MB; so
+  has the aarch64 wheel from 6.11 on, but that one needs glibc 2.39), so
+  **a WebP that plays in every desktop/headless check shows the placeholder in the
+  car.** An earlier version of this note said "the wheel ships the WebP plugin, checked
+  in its file list" — true and useless: the file list is not the link map. The first
+  two clips handed to the owner were WebP; the loader now says
+  `[mascot] not using mascot.webp: this build of Qt cannot read WebP …` and moves on to
+  the next candidate. To test "as on the Pi" on x86: `QCoreApplication.setLibraryPaths`
+  to a copy of the plugin folder without `imageformats/libqwebp.so`.** With no files a
+  placeholder icon-font face is shown; a file that fails to decode is skipped and
+  logged. A strip is one `QImageReader.read()` (0.12 s for the 15000×500 clip on x86 —
+  unmeasured on the Pi, expect 2–3×; pictures over `MAX_STRIP_PX` 40 MP are refused
+  unread), has no timing of its own (rest → boost pose in `STRIP_TRAVEL_S` 0.58 s
+  unless `mascot.json` sets `fps`), and `"frames": N` in `mascot.json` allows
+  non-square frames. A truncated PNG is refused outright (libpng read error).
   See `mascot/README.md` for the art spec (keep the figure inside radius 240 of the
   500 px slot — the ring has radius 270).
 - **With a clip the POSE follows the boost itself** (owner's spec 2026-12-26: "the last
@@ -268,7 +293,8 @@ deploy.
   are machine-made. Pipeline: red-dot retouch at native size → Real-ESRGAN 4× → clean
   backdrop plate from all 35 frames → BiRefNet matte + plate subtraction → RIFE v4.6
   in-betweens rendered over black AND green (two-backdrop keying gives exact alpha) and
-  passed back through the upscaler → packed to a 500×500 lossless animated WebP.
+  passed back through the upscaler → packed to 500×500 frames, as a PNG strip
+  (`strip.py`; the first two packs were lossless animated WebP, which the Pi cannot read).
   **Frames 18–23 are not interpolated:** between drawings 9 and 10 the mouth opens, and an
   interpolator can only fade it in (a pink smear — the owner spotted it at once as "the
   blurry frame"). Those six are one REAL drawing each, bent onto the interpolator's pose
