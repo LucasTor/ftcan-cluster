@@ -82,7 +82,9 @@ rolling back to Kivy would mean checking out a pre-removal commit and deploying 
   own `QTimer`s (`bridge.findChildren(QTimer)`) and call `bridge.tick()` by hand every
   second animation tick; hook the ticks with a one-line QML `FrameAnimation` whose
   `onTriggered` calls a Python slot, which queues the work with
-  `QTimer.singleShot(0, …)`; per tick: advance the clock 16 ms, `state.update({...})`
+  `QTimer.singleShot(0, …)` (now and then — 5 times in a 48 s clip, whenever an
+  animation restarts — Qt runs two animation ticks before the queued call: do the work
+  once per tick number, or the clip gets the same picture twice); per tick: advance the clock 16 ms, `state.update({...})`
   from a scripted drive (plus the GPS fields written directly, a position walked along
   `map_data.json`'s `route`), `view.grabWindow()` → `Format_RGB888` → raw frames into
   `ffmpeg -f rawvideo -pix_fmt rgb24 -framerate 60 … libx264 -pix_fmt yuv420p` (bt709
