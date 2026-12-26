@@ -1075,7 +1075,9 @@ class MascotArt:
             name = os.path.basename(path)
             t0 = time.monotonic()
             left_s = CUT_BUDGET_S - (t0 - start)    # one budget for them all
-            if left_s <= 0:
+            # a sliver is as good as nothing: a file started with it would
+            # be stopped at once and called too heavy, which it may not be
+            if left_s < 0.05:
                 the_rest()
                 left = len(paths) - tried
                 _say(f"[mascot] not looking at {left} more "
