@@ -356,7 +356,7 @@ deploy.
   Longer clips never REST on their first frames (frame 1 for 31–45 frames, 1–2 for
   46–60, 1–3 for 61–72; QML still walks through them). Tested: ±0.02 bar of ripple
   never makes it step back and forth, at 141 held pressures and 8 ripple shapes, for
-  30/48/72-frame clips; a 1.5 bar/s spool has the last frame up about 0.10 s after crossing
+  30/48/72-frame clips; a 1.5 bar/s spool has the last frame up 0.07–0.12 s after crossing
   0.75. A boost that is not a finite number counts as "no reading" for that sample and
   never gets into the low-pass. Alert, CAN dropout or no boost reading (see the gate
   below) → frame 0 in that tick. QML walks its `pos` to the wanted frame at no more than
@@ -372,8 +372,8 @@ deploy.
 - **The clip in use (2026-12-26, third pack: journal id `a4e022bb`, 4,443,477 bytes)**
   was made from a 245×300, 35-frame GIF the owner supplied (frames 5–12: the character
   sitting, then looking back and opening its mouth). Those eight frames hold only **six
-  distinct drawings**; the other 24 of the 30 frames are machine-made — **13 are a real
-  drawing bent into place, 11 an interpolator's in-betweens.** Pipeline: red-dot retouch
+  distinct drawings**; the other 24 of the 30 frames are machine-made — **15 are a real
+  drawing bent into place, 9 an interpolator's in-betweens.** Pipeline: red-dot retouch
   at native size → Real-ESRGAN 4× → clean backdrop plate from all 35 frames → BiRefNet
   matte + plate subtraction (+ `matte3.py`: three pockets of backdrop the plate never
   saw, white flecks on the black dash) → RIFE v4.6 in-betweens rendered over black AND

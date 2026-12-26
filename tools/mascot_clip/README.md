@@ -32,7 +32,7 @@ with 16 GB of RAM; no GPU (everything ran on 4 CPU cores):
 | 4 | `plate.py all_up4 plate` | rebuilds the empty room ("clean plate"): the camera never moves, so the median of every frame's uncovered pixels is the backdrop |
 | 5 | `cut.py up4c plate cut` | cuts the figure out: BiRefNet matte made binary, pockets of backdrop removed by subtracting the plate, edge pulled one pixel into the ink line and re-softened, rim colours re-estimated |
 | 5b | `matte3.py cut up4c` | three pockets of backdrop that step 5 left opaque (found later, frame by frame, as white flecks): made transparent by box, edge and rim colours redone as in step 5. Only the transparency changes |
-| 6 | `tween.py cut tw seq` | the in-betweens (see below): 6 distinct poses + 24 in-betweens = 30 frames. 11 are the interpolator's; 13 are real drawings bent into place (`onesided.py` where the mouth opens, `onesided3.py` where the whole head changes drawing; `tween.py` calls both) |
+| 6 | `tween.py cut tw seq` | the in-betweens (see below): 6 distinct poses + 24 in-betweens = 30 frames. 9 are the interpolator's; 15 are real drawings bent into place (`onesided.py` where the mouth opens, frames 18-23; `onesided3.py` for the other nine, 3-4, 12-16 and 27-28; `tween.py` calls both) |
 | 7 | `pack.py seq out --delay 20` | fits the smallest circle enclosing every frame's silhouette to radius 240 in a 500×500 canvas and writes the frames `out/f00.png`… and `out/mascot.webp` (lossless, every frame a keyframe) |
 | 8 | `sheet.py out out/mascot.png` | the frames in rows in one PNG (6 × 5 here): **the file the dash loads** |
 
@@ -66,7 +66,7 @@ was noticed.)
   noise.
 - **Frames 5–12 hold only six drawings** (6 repeats 5, 11 repeats 10), so the
   in-betweens are made between the six, more where the pose changes more
-  (`TWEENS` in `tween.py`).
+  (`PLAN` in `tween.py`).
 - **Interpolation:** RIFE v4.6 with test-time augmentation (`-x -z`; about a
   minute a frame on the CPU). Raw, its in-betweens are soft where things
   appear or disappear (the ear going behind the head, the mouth opening);
@@ -134,7 +134,7 @@ inside the nose, broken teeth), one frame of 5>7 whose eye highlight had
 faded out, a smear under the ear in 10>12, and three flecks of backdrop.
 What the third pack does, and what it taught:
 
-- **13 of the 24 in-betweens are now bent real drawings, 11 the
+- **15 of the 24 in-betweens are now bent real drawings, 9 the
   interpolator's.** Sequence: 0 K5 · 1-2 interpolated · 3-4 K7 bent · 5 K7 ·
   6-10 interpolated · 11 K8 · 12-14 K8 bent · 15-16 K9 bent · 17 K9 ·
   18-20 K9 bent · 21-23 K10 bent · 24 K10 · 25-26 interpolated · 27-28 K12

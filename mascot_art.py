@@ -867,7 +867,8 @@ def load_animation(path, cfg, budget_s=CUT_BUDGET_S, data=None, t0=None):
 
     The number of frames is settled BEFORE anything is decoded: for a GIF by
     walking its blocks (gif_frames -- only complete pictures count, so a file
-    that is cut short loses the frame it was cut in and no more), for a WebP
+    that is cut short loses the frame it was cut in, and the one before it
+    when nothing shows that one is whole), for a WebP
     by its container. One frame is not a clip and is refused there and then.
 
     Frames build on one another, so the file is decoded front to back, as

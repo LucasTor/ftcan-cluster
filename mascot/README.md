@@ -83,16 +83,17 @@ runs once to its last frame and back with them.
   0.58 s, unless `mascot.json` sets `fps`. In a GIF the frame delays are the
   speed limit (20 ms a frame = 50 frames a second; a delay of 10 ms or less
   counts as "not set" and plays at 10 a second, as it does in a browser).
-  Two limits apply whatever the file or `mascot.json` says: no more than
-  60 frames a second, and rest pose → boost pose never takes longer than
-  1.5 s — a character that cannot keep up with the boost gauge next to it
+  Two limits apply to a GIF's own timing and to `fps` in `mascot.json`: no
+  more than 60 frames a second, and rest pose → boost pose never takes longer
+  than 1.5 s — a character that cannot keep up with the boost gauge next to it
   would be showing the wrong thing. The journal says when that made a clip
   faster than its file.
 - **Weight:** the clip is cut into frames while the dash starts, and that
   may take about 2 seconds at most. A clip too heavy for that is cut short —
   the frames cut by then are used, and the journal says so — so keep it at
-  500×500 px. A file over 64 MB, a sheet over 40 megapixels or an animation
-  larger than 8000×8000 is not read at all.
+  500×500 px. A file over 64 MB is not read at all; a sheet over 40
+  megapixels or an animation whose canvas is over 64 megapixels (8000×8000)
+  is refused before it is decoded.
 - **A damaged file:** a GIF that was cut off (an interrupted copy) loses the
   frame it was cut in — and the one before it, when nothing shows that one
   is whole — and plays the rest; a damaged PNG or WebP is not used. Either
@@ -125,8 +126,8 @@ backwards).
 
 | File | Shown when | Required |
 | --- | --- | --- |
-| `neutral.png` | no boost (idle, cruise, CAN dropout, boot) | yes |
-| `happy.png` | on boost: from 0.15 bar, until the boost has been below 0.08 for half a second | yes |
+| `neutral.png` | no boost (idle, cruise, CAN dropout, boot) | recommended (a missing one is stood in for by the other) |
+| `happy.png` | on boost: from 0.15 bar, until the boost has been below 0.08 for half a second | recommended |
 | `alert.png` | a tell-tale blinks red (lean mixture, EGT, coolant, oil pressure) | optional |
 
 - **Format:** PNG with a transparent background (the dash is pure black).
