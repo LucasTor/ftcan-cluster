@@ -111,8 +111,10 @@ MAX_REFUSAL_LINES = 8
 # A sheet is one picture and is decoded in one go, which no budget can
 # interrupt, so its size is checked first (72 frames of 500 px are 18 MP)
 MAX_SHEET_PX = 40_000_000
-# The first frame of an animation is decoded and cut whatever the clock
-# says, so its size is checked first too. 64 MP is an 8000x8000 canvas: the
+# The first frame of a WebP is decoded and cut whatever the clock says (the
+# clock stops a GIF inside any frame, the first included: _Timed), and what
+# a frame costs to cut goes by its size as well, so the size is checked
+# before anything is decoded. 64 MP is an 8000x8000 canvas: the
 # largest clip the reviews still counted as legal (a GIF with small frames
 # on such a canvas), a little under what Qt itself allows a picture (256 MB
 # = 67 MP). It is a bound, not a comfortable one: a FULL frame of that size
