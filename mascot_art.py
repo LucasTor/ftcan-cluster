@@ -46,10 +46,14 @@ PROVIDER_ID = "mascot"          # image://mascot/<frame number>
 
 FRAME_PX = 500        # frames are cut no larger than the slot shows them
 MAX_FRAMES = 72       # a longer clip is thinned evenly (memory: <1 MB a frame)
-CUT_BUDGET_S = 2.0    # a clip too heavy to cut in this time is cut short:
-                      # the dash must never wait on artwork at boot
-# a GIF frame delay under 20 ms means "unset"; browsers play those at 10 fps
-MIN_DELAY_MS = 20
+CUT_BUDGET_S = 2.0    # a clip too heavy to cut in this time is cut short
+                      # (the frames cut so far are the clip): the dash must
+                      # never wait on artwork at boot
+# A frame delay of 10 ms or less means "unset" -- GIF tools write 0 or 1
+# hundredths for "as fast as possible" -- and plays at 10 fps, in browsers
+# and in Qt's GIF reader alike. Real durations start above that: 16-17 ms a
+# frame is an ordinary 60 fps WebP.
+UNSET_DELAY_MAX_MS = 10
 UNSET_DELAY_MS = 100
 
 CLIP_DEFAULTS = {
@@ -61,6 +65,21 @@ CLIP_DEFAULTS = {
     "focus": (0.5, 0.5),  # centre of the crop, 0..1 across the frame
     "zoom": 1.0,          # >1 crops tighter around the focus
 }
+
+
+class ClipError(Exception):
+    """Why a file is not a usable clip; the text goes to the journal."""
+
+
+def _say(text):
+    """One journal line. It must never raise -- a file name that is not valid
+    UTF-8 would, on a strict stdout -- because nothing about the artwork may
+    stop the dash from starting."""
+    try:
+        print(text.encode("utf-8", "backslashreplace").decode("utf-8"),
+              flush=True)
+    except Exception:
+        pass
 
 
 # ---------------------------------------------------------------- pure parts
@@ -120,8 +139,8 @@ def frame_plan(count, rest, boost, limit=MAX_FRAMES):
 
 
 def frame_delay(ms):
-    """A source frame's display time; unset/absurdly short ones play at 10 fps."""
-    return ms if ms >= MIN_DELAY_MS else UNSET_DELAY_MS
+    """A source frame's display time; an unset one plays at 10 fps."""
+    return ms if ms > UNSET_DELAY_MAX_MS else UNSET_DELAY_MS
 
 
 def clip_fps(delays_ms, plan, override=0.0):
@@ -209,7 +228,7 @@ def read_config(folder):
         with open(path, encoding="utf-8") as f:
             return clip_config(json.load(f))
     except (OSError, ValueError) as e:
-        print(f"[mascot] ignoring {CONFIG_NAME}: {e}", flush=True)
+        _say(f"[mascot] ignoring {CONFIG_NAME}: {e}")
         return clip_config(None)
 
 
@@ -249,20 +268,33 @@ def cut_frame(img, cfg, round_):
 
 
 def load_clip(path, cfg, budget_s=CUT_BUDGET_S):
-    """Cut the clip. Returns (frames ordered rest -> boost, fps, round).
+    """Cut the clip. Returns (frames ordered rest -> boost, fps, round), at
+    least two frames; raises ClipError when the file holds no usable clip.
 
-    GIF frames build on one another, so the file is decoded front to back
-    exactly once; only the planned frames are kept, each cut straight away.
+    GIF frames build on one another, so the file is decoded front to back,
+    as far as the last planned frame, and only the planned frames are kept,
+    each cut straight away. Two things can end the reading early:
+
+    - the file stops before the frames its header promises (a broken copy):
+      the plan is made again on the frames it really has, once;
+    - the time budget runs out (a clip too heavy for boot): the frames cut
+      so far are the clip -- it then ends short of its boost pose -- as long
+      as the rest pose is among them.
     """
     t0 = time.monotonic()
     count = QImageReader(path).imageCount()
-    for _ in range(2):      # a truncated file is re-planned on what decodes
+    late = False
+    for _ in range(2):
         reader = QImageReader(path)
         reader.setDecideFormatFromContent(True)
         plan = frame_plan(count, cfg["rest"], cfg["boost"])
         wanted = set(plan)
+        need = max(plan, default=-1) + 1    # reads this plan takes
         cut, delays, round_ = {}, [], False
-        for n in range(max(plan, default=-1) + 1):
+        for n in range(need):
+            if n and time.monotonic() - t0 > budget_s:
+                late = True
+                break
             img = reader.read()
             if img.isNull():
                 break
@@ -272,18 +304,29 @@ def load_clip(path, cfg, budget_s=CUT_BUDGET_S):
                     cfg["shape"] == "auto" and not _see_through(img))
             if n in wanted:
                 cut[n] = cut_frame(img, cfg, round_)
-            if time.monotonic() - t0 > budget_s:
-                print(f"[mascot] {os.path.basename(path)} is too heavy to cut "
-                      f"at boot: using its first {n + 1} of {count} frames "
-                      "(shrink or trim the clip)", flush=True)
-                delays = delays[:n + 1]
-                break
-        if len(delays) >= count:
+        if late or len(delays) >= need:
             break
-        count = len(delays)         # short read: plan again on what exists
-    plan = [n for n in plan if n in cut]
-    frames = [cut[n] for n in plan]
-    return frames, clip_fps(delays, plan, cfg["fps"]), round_
+        count = len(delays)         # the file ends early: plan on what it has
+    if not delays:
+        raise ClipError("not an animation Qt can decode")
+    if len(plan) < 2:
+        raise ClipError(
+            "a single frame is not a clip (a still picture is named "
+            "neutral.* / happy.*)" if count < 2 else
+            f"{CONFIG_NAME} makes rest and boost the same frame")
+    kept = [n for n in plan if n in cut]
+    if late:
+        got = f"{budget_s:g} s got through {len(delays)} of {need} frames"
+        if len(kept) < 2 or kept[0] != plan[0]:
+            raise ClipError(f"too heavy to cut at boot ({got}, not as far "
+                            "as a rest pose and one more): shrink or trim it")
+        _say(f"[mascot] {os.path.basename(path)} is too heavy to cut at boot "
+             f"({got}): using {len(kept)} of the {len(plan)} planned frames, "
+             "so it stops short of its boost pose -- shrink or trim it")
+    elif len(kept) < 2 or kept[0] != plan[0]:
+        raise ClipError(f"only {len(delays)} of its frames decode")
+    frames = [cut[n] for n in kept]
+    return frames, clip_fps(delays, kept, cfg["fps"]), round_
 
 
 class FrameProvider(QQuickImageProvider):
@@ -308,33 +351,37 @@ class FrameProvider(QQuickImageProvider):
 
 
 class MascotArt:
-    """Everything the slot can show, resolved once at startup."""
+    """Everything the slot can show, resolved once at startup. Nothing in
+    here can fail the app: whatever goes wrong, the slot gets less artwork
+    (in the end the placeholder face) and the journal says why."""
 
     def __init__(self, folder=None):
-        folder = MASCOT_DIR if folder is None else folder
-        self.stills = find_stills(folder)
+        self.stills = dict.fromkeys(MASCOT_MOODS, "")
         self.frames, self.fps, self.round = [], 0.0, False
+        try:
+            self._load(MASCOT_DIR if folder is None else folder)
+        except Exception as e:      # artwork must never stop the dash
+            self.frames, self.fps, self.round = [], 0.0, False
+            _say(f"[mascot] artwork problem, carrying on without: {e!r}")
+
+    def _load(self, folder):
+        self.stills = find_stills(folder)
         path = find_clip(folder)
         if not path:
             return
+        name = os.path.basename(path)
         t0 = time.monotonic()
         try:
-            self.frames, self.fps, self.round = load_clip(
-                path, read_config(folder))
-        except Exception as e:      # artwork must never stop the dash
-            print(f"[mascot] cannot use {os.path.basename(path)}: {e!r}",
-                  flush=True)
-            self.frames, self.fps, self.round = [], 0.0, False
+            frames, fps, round_ = load_clip(path, read_config(folder))
+        except ClipError as e:
+            _say(f"[mascot] not using {name}: {e}")
             return
-        if not self.frames:
-            print(f"[mascot] cannot read {os.path.basename(path)} "
-                  "(not an image Qt can decode)", flush=True)
-            return
-        f = self.frames[0]
-        print(f"[mascot] {os.path.basename(path)}: {len(self.frames)} frames "
-              f"{f.width()}x{f.height()}, {self.fps:.1f} fps, "
-              f"{'medallion' if self.round else 'full frame'}, cut in "
-              f"{time.monotonic() - t0:.2f}s", flush=True)
+        self.frames, self.fps, self.round = frames, fps, round_
+        f = frames[0]
+        _say(f"[mascot] {name}: {len(frames)} frames "
+             f"{f.width()}x{f.height()}, {fps:.1f} fps, "
+             f"{'medallion' if round_ else 'full frame'}, cut in "
+             f"{time.monotonic() - t0:.2f}s")
 
     @property
     def clip(self):

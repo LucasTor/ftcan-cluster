@@ -265,7 +265,7 @@ def compute_pills(state):
     }
 
 
-# --- mascot layout (fourth layout, `mascot`) ---
+# --- mascot layout (`mascot`) ---
 # The character in the middle of that layout mirrors the turbo: neutral off
 # boost, happy on boost. Hysteresis plus a short minimum dwell keep a manifold
 # pressure hovering around atmospheric (part-throttle cruise, the 2-step
@@ -277,6 +277,15 @@ MASCOT_HAPPY_ON_BAR = 0.15     # boost above this -> happy
 MASCOT_HAPPY_OFF_BAR = 0.08    # ...and back to neutral below this
 MASCOT_MIN_DWELL_S = 0.5       # hold a boost mood at least this long
 MASCOT_ALERT_KEYS = tuple(k for k, _icon, _color, blinks in PILLS if blinks)
+# The tell-tales are bare comparisons, so a reading sitting right at its
+# threshold (coolant creeping through 100 °C, lambda hovering at the rich
+# limit in a pull) switches one on and off many times a second. The alert is
+# therefore entered at once but only left this long after the last blink.
+MASCOT_ALERT_HOLD_S = 1.0
+# The first CAN frame after a dropout proves the bus is back, not that the
+# boost reading is fresh (it may be the EGT module's or the fuel sender's):
+# the mascot waits this long before it reacts to anything again.
+MASCOT_RESUME_GRACE_S = 0.25
 MASCOT_MOODS = ("neutral", "happy", "alert")
 
 
@@ -285,22 +294,44 @@ def mascot_alert(pills):
     return any(pills.get(k) for k in MASCOT_ALERT_KEYS)
 
 
+class MascotGate:
+    """Whether the mascot may react to the readings at all: not while there
+    is nothing real to react to (CAN dropout), and not for the first
+    MASCOT_RESUME_GRACE_S after that ends. Pure logic: feed ``sample()``
+    every tick and hand the result to ``MascotMood`` / ``MascotPose`` as
+    their ``valid``."""
+
+    def __init__(self):
+        self._since = None    # when the readings became usable
+
+    def sample(self, t, usable):
+        if not usable:
+            self._since = None
+            return False
+        if self._since is None:
+            self._since = t
+        return t - self._since >= MASCOT_RESUME_GRACE_S
+
+
 class MascotMood:
     """The mascot's expression: 'neutral' / 'happy' / 'alert'.
 
     Pure logic (like ``BulbCheck``): feed ``sample()`` every tick and render
     the returned mood. ``valid`` is False while there is nothing real to
-    react to (boot intro, CAN dropout) — the face rests at neutral.
+    react to (``MascotGate``) — the face rests at neutral. ``alert`` (a
+    blinking tell-tale is on) shows at once and is held for
+    MASCOT_ALERT_HOLD_S after the last sample that had it.
     """
 
     def __init__(self):
         self._happy = False
-        self._flip_t = None   # time of the last neutral<->happy flip
+        self._flip_t = None    # time of the last neutral<->happy flip
+        self._alert_t = None   # time of the last sample with the alert on
 
     def sample(self, t, boost_bar, alert=False, valid=True):
         if not valid:
             self._happy = False
-            self._flip_t = None
+            self._flip_t = self._alert_t = None
             return "neutral"
         want = self._happy
         if self._happy and boost_bar < MASCOT_HAPPY_OFF_BAR:
@@ -313,6 +344,11 @@ class MascotMood:
             self._happy = want
             self._flip_t = t
         if alert:
+            self._alert_t = t
+        elif (self._alert_t is not None
+              and t - self._alert_t >= MASCOT_ALERT_HOLD_S):
+            self._alert_t = None
+        if self._alert_t is not None:
             return "alert"
         return "happy" if self._happy else "neutral"
 
@@ -327,7 +363,7 @@ class MascotMood:
 # clearly below it: the character must not tremble at a steady pressure.
 # (at rest wherever the mood machine calls it "off boost": that also keeps
 # the bench demo's 0.06 bar cruise at rest after a pull)
-MASCOT_POSE_START_BAR = MASCOT_HAPPY_OFF_BAR   # the pose moves above this...
+MASCOT_POSE_START_BAR = MASCOT_HAPPY_OFF_BAR   # at rest up to this...
 MASCOT_POSE_FULL_BAR = 0.75    # ...and the last frame comes up at this
 MASCOT_POSE_SMOOTH_S = 0.10    # low-pass time constant on the boost it follows
 MASCOT_POSE_SLACK_BAR = 0.03   # a frame is held this far below its own boost
@@ -346,13 +382,15 @@ class MascotPose:
     Frame k of an n-frame clip comes up when the boost reaches the k-th of
     n-1 equal steps from MASCOT_POSE_START_BAR to MASCOT_POSE_FULL_BAR (so
     the last frame comes up exactly at the latter) and goes again once the
-    boost is MASCOT_POSE_SLACK_BAR below that; at or below the start it is
-    always the rest pose.
+    boost is MASCOT_POSE_SLACK_BAR below that. The rest pose has the same
+    band on its other side: at or below the start it is always the rest
+    pose, and the character only leaves it once the boost is
+    MASCOT_POSE_SLACK_BAR above the start.
 
     Pure logic: feed ``sample()`` every tick. ``valid`` is False whenever the
     character must rest whatever the boost says: on alert (a blinking
     tell-tale -- it must not celebrate while the row says the engine is being
-    hurt), during a CAN dropout.
+    hurt), during a CAN dropout (``MascotGate``).
     """
 
     def __init__(self):
@@ -375,11 +413,11 @@ class MascotPose:
         self._t = now
         last = count - 1
         x = mascot_pose(self._boost) * last          # position, in frames
-        if x <= 0.0:
-            self._frame = 0
+        slack = MASCOT_POSE_SLACK_BAR * last / (
+            MASCOT_POSE_FULL_BAR - MASCOT_POSE_START_BAR)
+        if x <= 0.0 or (self._frame == 0 and x < slack):
+            self._frame = 0                           # at rest (see above)
         else:
-            slack = MASCOT_POSE_SLACK_BAR * last / (
-                MASCOT_POSE_FULL_BAR - MASCOT_POSE_START_BAR)
             rising = int(x)                           # shown on the way up
             falling = min(last, int(x + slack))       # still held on the way down
             self._frame = min(max(self._frame, rising), falling)

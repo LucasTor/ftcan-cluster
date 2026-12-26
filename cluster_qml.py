@@ -36,8 +36,8 @@ from decisions import (EXIT_GAME, LAYOUT_NAMES, NO_CAN_DEMO_DELAY,
                        alert_banner, channel_levels,
                        INTRO_PAUSE_MS, INTRO_SWEEP_MS, INTRO_GAUGE_HOLD_MS,
                        INTRO_DIAL_HOLD_MS, INTRO_RETURN_MS, MEDIA_ART_ICON,
-                       PILLS, BulbCheck, MascotMood, MascotPose, MediaToast,
-                       PeakTracker,
+                       PILLS, BulbCheck, MascotGate, MascotMood, MascotPose,
+                       MediaToast, PeakTracker,
                        THRESHOLDS, acc_active, can_stale,
                        clock_text, compute_pills, demo_allowed,
                        gamepad_present, gps_banner, lambda_state, mascot_alert,
@@ -284,6 +284,7 @@ class SensorBridge(QObject):
         self._alert_level = LEVEL_OK
         self._alert_text = ""
         self._can_stale = False
+        self._mascot_gate = MascotGate()
         self._mascot = MascotMood()
         self._mascot_mood = "neutral"
         self._pose = MascotPose()
@@ -392,14 +393,16 @@ class SensorBridge(QObject):
                 state, self._levels)
             # the demo keeps the tell-tale row dark (see _set_pills), so it
             # never alerts the mascot either; real data reuses the row's
-            # own verdicts
+            # own verdicts. The pose rests for as long as the mood says
+            # "alert" (the mood debounces it), so the two always agree.
+            fresh = self._mascot_gate.sample(now, not self._can_stale)
             self._mascot_mood = self._mascot.sample(
                 now, state.map,
                 alert=demo_t is None and mascot_alert(self._pill_active),
-                valid=not self._can_stale)
+                valid=fresh)
             self._mascot_frame = self._pose.sample(
                 now, state.map, len(self._art.frames),
-                valid=not self._can_stale and self._mascot_mood != "alert")
+                valid=fresh and self._mascot_mood != "alert")
 
         self._emit_changes()
 

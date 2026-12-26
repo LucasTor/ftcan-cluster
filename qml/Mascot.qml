@@ -22,7 +22,8 @@ Item {
     readonly property string mood: sensors.mascot_mood
     readonly property var art: sensors.mascot_art       // {mood: url or ""}
     readonly property var clip: sensors.mascot_clip     // {count, fps, round}
-    readonly property bool animated: clip.count > 0
+    // (count is 0 or at least 2: one frame is not a clip, mascot_art.py)
+    readonly property bool animated: clip.count > 1
     property bool alertRing: true      // red pulse ring around the slot on alert
     property bool showHint: true       // "add your art" caption on the placeholder
 
