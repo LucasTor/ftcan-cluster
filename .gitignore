@@ -7,3 +7,17 @@ venv/
 
 # OS
 .DS_Store
+
+# Mascot artwork is the owner's own files: it lives in the working copy and
+# is deployed from there (deploy.sh rsyncs the folder, ignored or not), but
+# this repo is public, so it is never committed.
+mascot/*
+!mascot/README.md
+!mascot/mascot.json
+
+# The clip tools' downloads and work folders (models, binaries, the owner's
+# frames at every stage) stay out of git like the artwork itself: only the
+# scripts and their README are tracked.
+tools/mascot_clip/*
+!tools/mascot_clip/*.py
+!tools/mascot_clip/README.md

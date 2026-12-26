@@ -46,7 +46,8 @@ rolling back to Kivy would mean checking out a pre-removal commit and deploying 
 ## You cannot see the screen — how to verify
 
 - The app runs headless via systemd `can-cluster.service` → `/usr/local/bin/start-can-cluster.sh`
-  → `poetry run python start_cluster_qml.py`. Confirm health with the journal (you're in the
+  → the poetry venv's own `python start_cluster_qml.py` (`poetry run` only as a fallback —
+  see "Boot time"). Confirm health with the journal (you're in the
   `systemd-journal` group, no sudo): `./logs.sh`, `./logs.sh gpio`, `./logs.sh 100`.
   "Service active, 0 restarts, no traceback" = it built the scene and is running.
 - **For visual checks, render locally and screenshot.** This Mac has a real display: run a
@@ -57,6 +58,38 @@ rolling back to Kivy would mean checking out a pre-removal commit and deploying 
   when other windows occlude the test window (compositor artifact — re-run with the window
   unobstructed before believing a bad grab). Irrelevant on the Pi (eglfs fullscreen, no
   compositor). Throwaway harness files: keep them in the scratchpad, never deploy them.
+- **No Mac? A headless Linux box renders it too (verified 2026-12-25 in a cloud session,
+  Ubuntu 24.04 x86_64):** Xvfb + Mesa llvmpipe gives Qt a real OpenGL window, so the
+  ring/map custom nodes DO render (unlike `offscreen`), with the 4x MSAA, on the Pi's own
+  Qt version. Recipe: `apt-get install libxcb-cursor0 libxkbcommon-x11-0 libxcb-icccm4
+  libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xinerama0 libxcb-xkb1 libegl1
+  libgl1 libopengl0`; a python3.11 venv with `pyside6-essentials==6.7.3`; then
+  `xvfb-run -a -s "-screen 0 1920x1080x24" env QT_SCALE_FACTOR=2 LIBGL_ALWAYS_SOFTWARE=1
+  DEV=true python harness.py` — `QT_SCALE_FACTOR=2` stands in for the Retina factor, so
+  `view.grabWindow()` is exactly 1920×720. To put the app in a known state, feed
+  `state.update({...})` from a `QTimer` every ~40 ms (that IS a CAN frame: demo off,
+  tell-tales live; stop feeding for >3 s to get the dropout state) and wait out the 5 s
+  intro first. `view.frameSwapped` counts repaints (0/s = a truly static scene). End the
+  harness with `os._exit()` — a normal teardown destroys the bridge before the scene and
+  spams harmless "Cannot read property … of null" TypeErrors.
+- **A video of the dash (done 2026-12-26 for the owner, same headless box):** never
+  capture in real time — render frame by frame on a virtual clock, so the result is
+  smooth however slow the software renderer is (a 48 s 1920×720 clip took 60 s).
+  `QSG_FIXED_ANIMATION_STEP=yes` makes every Qt animation advance exactly 16 ms per
+  animation tick (verified on 6.7.3; `QAnimationDriver` is NOT exposed by PySide6, the
+  env var is the way). The harness: patch `time.monotonic` to a variable BEFORE
+  importing the app (the bridge, `decisions` and the map read it); stop the bridge's
+  own `QTimer`s (`bridge.findChildren(QTimer)`) and call `bridge.tick()` by hand every
+  second animation tick; hook the ticks with a one-line QML `FrameAnimation` whose
+  `onTriggered` calls a Python slot, which queues the work with
+  `QTimer.singleShot(0, …)` (now and then — 5 times in a 48 s clip, whenever an
+  animation restarts — Qt runs two animation ticks before the queued call: do the work
+  once per tick number, or the clip gets the same picture twice); per tick: advance the clock 16 ms, `state.update({...})`
+  from a scripted drive (plus the GPS fields written directly, a position walked along
+  `map_data.json`'s `route`), `view.grabWindow()` → `Format_RGB888` → raw frames into
+  `ffmpeg -f rawvideo -pix_fmt rgb24 -framerate 60 … libx264 -pix_fmt yuv420p` (bt709
+  tags, `+faststart`). Declared 60 fps for 16 ms steps = plays 4 % slow, which nobody
+  sees; a 62.5 fps file would judder on 60 Hz screens. A static apt ffmpeg is enough.
 
 ## Data flow (how a value reaches a pixel)
 
@@ -116,7 +149,7 @@ deploy.
   lists the same DataID as a PowerFT ECU measure, which the gate drops. `log_realtime()` prints
   each measure's sender ProductID for discovery.
 
-## The map layout (third layout, `map`)
+## The map layout (`map`, fifth in the carousel)
 
 - **NFS-style perspective street map** of São Marcos - RS at the car's GPS position:
   heading-up, car chevron fixed near the bottom, glowing tapered road ribbons (triangle
@@ -166,6 +199,350 @@ deploy.
   layers × 3 glowing classes + 4 core classes; ~2 ms/frame on the Pi). The journal gets
   `[map] redraw avg X.Xms over 600 frames` every ~20 s — check it after deploying map changes;
   glow layers are the first knob if the Pi can't hold 30 fps.
+
+## The mascot layout (`mascot`, the first in the carousel — written 2026-12-25/26, NOT yet deployed)
+
+- **What it is:** a character slot dead centre that reacts to the turbo, inside a boost
+  "charge ring", with two digital wings: left = RPM number, gear box (doubles as the shift
+  lamp), 20 shift LEDs over a segmented RPM bar with the redline, big SPEED; right = big
+  BOOST + LAMBDA and a 3×3 vitals grid (oil press / engine temp / EGT max · fuel press /
+  oil temp / intake temp · battery / fuel level / ethanol). Owner picked this composition
+  from rendered candidates.
+- **The character artwork is the OWNER'S OWN files — not drawn in code and NOT in git.**
+  (The session that built this would not draw the character the owner wanted, so the slot
+  takes files. The repo is public, so `.gitignore` excludes `mascot/*` except its README
+  and `mascot.json`; `deploy.sh` rsyncs the working folder, so ignored files still reach
+  the Pi. **Consequence: the artwork exists only in the owner's working copy — a fresh
+  clone shows the placeholder face until `mascot/mascot.png` is put back**; a deploy from
+  a checkout without artwork leaves the Pi's own files alone and says so.) All of it is
+  resolved ONCE at startup by `mascot_art.py` (`MascotArt`; restart after changing files;
+  `MASCOT_DIR` env overrides the folder for harnesses). Two kinds:
+  - **a clip** — `mascot/mascot.png`, **a PNG sprite sheet** (all frames in one picture,
+    equal squares in rows, rest pose first; the clip in use is 6×5 frames of 500 px =
+    3000×2500 — a 15000×500 one-row strip is just as valid for the loader, but pictures
+    over 8000 px a side are refused by chat uploads and scaled by many tools, which is
+    how the grid came about), else `mascot.webp` / `mascot.gif` (animations), else any
+    other `.gif`: the candidates are tried in that order and the first that loads is the
+    clip (`find_clips` / `load_clip`). **What a file IS goes by its first bytes, never
+    its name:** PNG = sheet, GIF / WebP = animation, anything else (an SVG, a JPEG, an
+    icon under a clip's name) is refused without a decoder being made. **The sheet
+    exists because the Pi cannot read WebP — see "Formats" below.** The frames are
+    decoded at startup on the GUI thread with `QImageReader`, cut to ≤ `FRAME_PX` 500
+    and handed to QML by a `QQuickImageProvider` as `image://mascot/<n>`
+    (`sensors.mascot_clip` = `{count, fps, round, rest_hurry}`; count is 0 or at least
+    2); `qml/Mascot.qml` keeps one `Image` per frame and flips which one is visible, so
+    playback decodes and uploads nothing. Optional `mascot/mascot.json`: `rest`/`boost`
+    (use part of a longer clip), `fps`, `frames`, `shape`, `focus`, `zoom`. A clip with
+    no transparency becomes a round medallion.
+    **The journal always ends with ONE line saying what the slot shows:**
+    `[mascot] mascot.png: 30 frames 500x500, 50.0 fps, full frame, cut in 0.13s, id
+    a4e022bb` — or `[mascot] no clip; stills: neutral.png, happy.png` — or `[mascot] no
+    artwork in <folder>: showing the placeholder face`. **The id is the crc32 of the
+    file; `deploy.sh` prints the same id for the file it sends** (`character artwork:
+    mascot.png (id …)`), so "is the Pi showing the clip I just made" is a comparison of
+    two numbers. Before that line: one per file passed over (`[mascot] not using <file>:
+    <reason>` — the reason says what to do) and one per thing worth knowing (`… is cut
+    short: using its N complete frames`, `… would take 2.8 s; the slot allows 1.5 s, so
+    it runs at 23.3 fps instead of 12.5`, `[mascot] mascot.json: not using "rest": 5.0
+    (a whole number is needed)`).
+    **Loader rules (hardened after three code reviews and an independent check of the
+    fixes, 2026-12-26) — nothing in that folder may stop the boot or hold it for long:**
+    - *Bounded.* A candidate over `MAX_FILE_BYTES` 64 MB is refused by its size, unread;
+      an animation's canvas over `MAX_FRAME_PX` 64 MP and a sheet over `MAX_SHEET_PX`
+      40 MP are refused before anything is decoded; a single-frame file is refused
+      before any pixel is decoded; `mascot.json` over 64 kB is not parsed. Reading,
+      scanning and cutting share `CUT_BUDGET_S` 2 s — **one budget for all the
+      candidates together**: each gets what the ones before it left, and none is
+      started once it is gone (`mascot.*` always comes first, so the named clip always
+      has all of it). A clip that cannot be cut in its time is cut SHORT, not dropped:
+      the frames cut by then are the clip, provided the rest pose and one more are among
+      them (it then stops short of its boost pose, and the journal says so). The clock
+      is looked at between frames, so what ONE frame can cost is bounded otherwise: a
+      sheet's single decode and a WebP frame by the pixel caps (those decoders do a
+      fixed amount of work per pixel); a GIF frame by the clock itself — Qt's GIF
+      decoder works through whatever the frame's data expands to, on the canvas or off
+      it (a crafted 3 MB file kept it busy for 29 s), so a GIF is read through
+      `_Timed`, a `QBuffer` whose `readData()` stops handing out data at the deadline
+      (the decoder fetches 4 kB at a time; PNG and WebP keep the plain `QBuffer`).
+      **PySide trap:** `QBuffer.readData()` called from Python returns TEXT (cut at the
+      first NUL, UnicodeDecodeError on the rest), so the subclass slices its own bytes
+      at `pos()`. Every refused candidate is looked at, but only the first
+      `MAX_REFUSAL_LINES` 8 get a journal line each; one line counts the rest.
+      Measured on x86, warm cache (expect 2–3× on the Pi plus the SD read): the real
+      sheet 0.13 s; a 39.7 MP sheet 1.1 s; a pathological WebP of full 8000×8000 frames
+      2.3 s and 1 GB of memory (the one overrun left: one frame at the pixel cap).
+    - *A damaged GIF.* Qt hands out the picture a GIF was cut off in as if it were whole
+      (half drawn, and counted), which used to put a half-drawn frame up as the boost
+      pose. `gif_frames()` walks the file's block structure first, and a picture counts
+      only when its last sub-block is there AND the next block (or the trailer) starts
+      behind it. The second half is for the copy whose lost end reads as zeros (an
+      interrupted copy, a hole): the cut picture's chain of sub-blocks "ends" at the
+      first zero, and only what follows gives it away. The price: a file without its
+      trailer, or with a stray byte between two blocks, loses the last picture before
+      that point even when it is whole — the two cannot be told apart. Bytes after the
+      trailer change nothing.
+    - *Speed.* The rate is (frames − 1) / (MEDIAN frame delay × steps): a first frame
+      held for 2 s does not slow the clip. A delay of 10 ms or less is "unset" and
+      counts as 100 ms, as in a browser (`UNSET_DELAY_MAX_MS`; 16–17 ms is an ordinary
+      60 fps WebP). Two limits: `MAX_FPS` 60, and rest → boost pose never slower than
+      `MAX_TRAVEL_S` 1.5 s — that floor applies to the file's own timing and to `"fps"`
+      in `mascot.json` alike, because the clip's pace is the speed limit of the pose and
+      a pose that cannot keep up with the boost is wrong. A sheet has no timing of its
+      own: rest → boost in `SHEET_TRAVEL_S` 0.58 s unless `mascot.json` sets `fps` (that
+      default is not capped at 60: a sheet of more than 35 frames steps over frames).
+    - *`mascot.json`.* UTF-8 with or without a byte order mark; a file that is too big,
+      not JSON or nested too deep gives the defaults and one line; a single unusable
+      entry costs only that entry, and one line names them (`rest`/`boost` must be whole
+      numbers, key names are lower case).
+    - *Never raises.* `MascotArt.__init__` catches everything (`[mascot] artwork
+      problem, carrying on without: …`, then the closing line), `_say()` cannot raise,
+      and control characters or non-UTF-8 bytes in a file name are printed as escapes —
+      no file name can start a journal line of its own.
+  - **stills** — `neutral.*`, `happy.*`, optional `alert.*` → the constant
+    `sensors.mascot_art` map, cross-faded by mood. A clip replaces neutral/happy. Each
+    mood takes the first file, in the order `.png .svg .webp .jpg .jpeg .gif`, that this
+    build of Qt can read; one it cannot (`.webp` on the Pi) is passed over with a
+    journal line and the next file gets its turn — **stills for the car should be PNG.**
+  **Formats — what the Pi's Qt can read (checked 2026-12-26 against the real
+  `PySide6_Essentials-6.7.3-cp39-abi3-manylinux_2_31_aarch64.whl`, ELF `NEEDED` of each
+  plugin): PNG always (libpng 1.6.44 is built into `libQt6Gui.so.6` itself) and GIF
+  (`libqgif.so` needs only Qt). NOT WebP and not TIFF: the wheel does ship
+  `libqwebp.so`, but the aarch64 build is a 40 kB shim linked against the SYSTEM's
+  `libwebp.so.6` / `libwebpdemux.so.2` / `libwebpmux.so.3` (and `libqtiff.so` against
+  `libtiff.so.5`); Debian 12 only has `libwebp.so.7` / `libtiff.so.6`, so the plugin
+  cannot load — which is exactly why `tools/pi/prefetch.list` (generated on the Pi from
+  the running app's maps) lists gif/icns/ico/jpeg/svg/tga/wbmp and no webp/tiff. The
+  x86_64 and macOS wheels have libwebp built in (their `libqwebp` is 0.5 / 1.1 MB; so
+  has the aarch64 wheel from 6.11 on, but that one needs glibc 2.39), so
+  **a WebP that plays in every desktop/headless check shows the placeholder in the
+  car.** An earlier version of this note said "the wheel ships the WebP plugin, checked
+  in its file list" — true and useless: the file list is not the link map. The first
+  two clips handed to the owner were WebP; the loader now says
+  `[mascot] not using mascot.webp: this build of Qt cannot read WebP …` and moves on to
+  the next candidate. To test "as on the Pi" on x86: `QCoreApplication.setLibraryPaths`
+  to a copy of the plugin folder without `imageformats/libqwebp.so`.** (Desktop only:
+  an animated WebP must be packed with every frame a full keyframe — Pillow `kmin=1,
+  kmax=1`, as `tools/mascot_clip/pack.py` does. Qt 6.7.3 does not clear an OPAQUE
+  sub-frame flagged dispose-to-background, so later frames can show pixels the source
+  never had; libwebp writes such frames at default settings for blocky artwork.) With
+  no files a placeholder icon-font face is shown. A sheet is one `QImageReader.read()`
+  and has no timing of its own (see *Speed*). **The frame size is not stored anywhere:**
+  `sheet_cells` takes the largest square that tiles the picture, gcd(w, h) — right for
+  one row/column and for grids whose columns and rows share no factor (the packer
+  `tools/mascot_clip/sheet.py` only makes such grids); any other grid needs
+  `"frames": N` in `mascot.json` (then: the largest square giving at least N). Empty
+  squares at the end are not counted. A truncated PNG is refused outright (libpng read
+  error). Trap: a STILL picture saved as `mascot.png` is refused as "a single frame"
+  only when it is square — a 1000×1500 one divides into six 500 px squares and is
+  taken for a six-frame sheet.
+  See `mascot/README.md` for the art spec (keep the figure inside radius 240 of the
+  500 px slot — the ring has radius 270).
+- **With a clip the POSE follows the boost itself** (owner's spec 2026-12-26: "the last
+  frame at 0.75 bar"). `decisions.MascotPose` → bridge int prop `sensors.mascot_frame`:
+  frame k of n comes up at the k-th of n−1 equal steps from `MASCOT_POSE_START_BAR`
+  (= `MASCOT_HAPPY_OFF_BAR`, 0.08 — keeps the bench demo's 0.06 bar cruise at rest) to
+  `MASCOT_POSE_FULL_BAR` 0.75 (so the last frame comes up exactly at 0.75 bar). One
+  frame of a 30-frame clip is only 0.0231 bar wide — MAP ripple territory — so the boost
+  is low-passed (`MASCOT_POSE_SMOOTH_S` 0.1 s) and a frame, once shown, is held until
+  the boost is `MASCOT_POSE_SLACK_BAR` **0.045** below where it came up. **The slack has
+  to stay wider than the ripple it must ignore** (±0.02 bar = 0.04 peak to peak): then a
+  boost that stays inside any window narrower than the slack can move the pose one way
+  only, whatever its shape or frequency. (It was 0.03 until the third review — narrower
+  than that ripple; only the low-pass hid it, and only above ~1.5 Hz: slow hunting made
+  the pose step back and forth.) What the slack costs, for the 30-frame clip: the
+  character leaves the rest pose at 0.125 bar (START + SLACK) and is back at rest at
+  0.080; the last frame comes up at 0.750 and is kept down to 0.705; the mouth opens
+  (frame 20 → 21) at 0.565 and shuts at 0.520; frame 1 is only ever passed through.
+  Longer clips never REST on their first frames (frame 1 for 31–45 frames, 1–2 for
+  46–60, 1–3 for 61–72; QML still walks through them). Tested: ±0.02 bar of ripple
+  never makes it step back and forth, at 141 held pressures and 8 ripple shapes, for
+  30/48/72-frame clips; a 1.5 bar/s spool has the last frame up 0.07–0.12 s after crossing
+  0.75. A boost that is not a finite number counts as "no reading" for that sample and
+  never gets into the low-pass. Alert, CAN dropout or no boost reading (see the gate
+  below) → frame 0 in that tick. QML walks its `pos` to the wanted frame at no more than
+  the clip's own frame rate (`clip.fps`: the current clip plays at 50 fps, rest → full
+  in 0.58 s; the source GIF took 0.49 s), so a launch plays as motion instead of
+  teleporting. **One move is faster: the walk back to rest on an alert or a dropout
+  runs `decisions.MASCOT_REST_HURRY` (3) times the clip's rate** (0.19 s) — at the
+  clip's own rate the boost pose stayed up for 0.58 s beside the red ring, or beside
+  readouts already showing "—". **While the layout is hidden the slot does not touch
+  `pos` at all** and is put on the wanted frame the moment it is shown: a frame flipped
+  in a hidden slot still makes Qt redraw the whole window (the hidden clip used to add
+  2–12 repaints per boost step to whatever layout was on screen).
+- **The clip in use (2026-12-26, third pack: journal id `a4e022bb`, 4,443,477 bytes)**
+  was made from a 245×300, 35-frame GIF the owner supplied (frames 5–12: the character
+  sitting, then looking back and opening its mouth). Those eight frames hold only **six
+  distinct drawings**; the other 24 of the 30 frames are machine-made — **15 are a real
+  drawing bent into place, 9 an interpolator's in-betweens.** Pipeline: red-dot retouch
+  at native size → Real-ESRGAN 4× → clean backdrop plate from all 35 frames → BiRefNet
+  matte + plate subtraction (+ `matte3.py`: three pockets of backdrop the plate never
+  saw, white flecks on the black dash) → RIFE v4.6 in-betweens rendered over black AND
+  green (two-backdrop keying gives exact alpha) and passed back through the upscaler →
+  packed to 500×500 frames, as a PNG sprite sheet (`sheet.py`; the first two packs were
+  lossless animated WebP, which the Pi cannot read).
+  **Where the drawing itself changes, an interpolator can only cross-fade** — the mouth
+  opening (9 → 10: a pink smear, which the owner spotted at once as "the blurry frame"),
+  the head tipping back (8 → 9: no ink line on the ear, a ghosted eye, a second nose
+  inside the nose). There the frames are one REAL drawing each, bent onto the
+  interpolator's pose with optical flow (`onesided.py`, `onesided3.py`), so the drawing
+  changes in ONE step, as in the original animation: the head at frame 14 → 15
+  (0.427 bar on the way up, 0.382 coming down), the mouth at 20 → 21 (0.565 up, 0.520
+  down). Sequence map: 0 K5 · 1–2 interpolated · 3–4 K7 bent · 5 K7 · 6–10 interpolated ·
+  11 K8 · 12–14 K8 bent · 15–16 K9 bent · 17 K9 · 18–20 K9 bent · 21–23 K10 bent ·
+  24 K10 · 25–26 interpolated · 27–28 K12 bent · 29 K12. An independent frame-by-frame
+  check passed it ("no frame worse than before, nothing shows at 1× on black"); what it
+  left as low findings, all needing 2× or more: a ghosted far eye in 7–8, a mint cast on
+  the teeth in 25–26, the ear notch in 20 and 27, the highlight shape in 3 — and the
+  14 → 15 step itself, which is big (the whole head changes drawing between two sharp
+  frames): a boost swinging by more than the 0.045 bar hold band around 0.4 bar shows
+  it as a head pop. Scripts and the hard-won details are in **`tools/mascot_clip/`**
+  (its README); they are a record of that one job, not part of the app. Lesson: judge
+  the frames one by one, on black at 1:1 and enlarged, not only in motion — a soft frame
+  is a pose the dash can sit on at a steady boost.
+- **Mood logic is in `decisions.py`** (`MascotMood`, pure like `BulbCheck`): happy in
+  the very sample the boost is above `MASCOT_HAPPY_ON_BAR` 0.15; neutral again only
+  once the boost has stayed below `MASCOT_HAPPY_OFF_BAR` 0.08 for `MASCOT_MIN_DWELL_S`
+  0.5 s without a break (the gap keeps the bench demo's 0.06 bar cruise neutral). The
+  delay is one-sided since the third review: it used to apply to both flips, so the
+  throttle cut of a gear change (0.15–0.3 s) dropped the face mid-pull and the face came
+  up to 0.5 s late for the boost. Known price, stills/placeholder only: a lift of about
+  0.57–0.7 s shows neutral for a few ticks (raise the dwell if it ever bothers).
+  **"alert" = a blinking tell-tale is on with a RED verdict** (`mascot_alert`:
+  `MASCOT_ALERT_KEYS` is derived from `PILLS`' blinks flag — lambda/egt/temp/oil — and
+  `MASCOT_CAUTION_VERDICTS`, amber, is left out: the only amber blinking verdict is
+  lambda RICH, which is ordinary enrichment under boost on this engine, and it used to
+  send the character to its rest pose in the middle of every rich pull). It is read
+  from the bridge's own `_pill_active` — so the face can never look happy while the row
+  blinks red, and retuning a tell-tale threshold retunes the face. The alert is entered
+  at once and **held `MASCOT_ALERT_HOLD_S` 1 s after the last sample that had it**: the
+  tell-tales are bare comparisons, so a reading sitting on its threshold (coolant
+  creeping through 100 °C, lambda at the lean limit) flips one many times a second, and
+  the character used to flap between rest and the boost pose with it. **The alert needs
+  no boost reading** — whenever the row shows red the character does (the ECU silent
+  while the EGT-4 module still reports a hot cylinder: red ring, rest pose).
+  **What counts as a boost reading: `MascotGate`.** The bridge feeds it "the demo is
+  feeding this tick, or the bus is not stale AND a frame that carried MAP arrived within
+  3 s" (`decisions.map_fresh` ← `SensorState.since_map()`; `update()` stamps that clock
+  whenever the mapping has `map`). CAN activity alone is not enough: the EGT-4 module
+  and the fuel sender keep the bus alive with the ECU silent, and after a dropout their
+  frames can be the first back — the pre-dropout boost used to be shown as happy / full
+  boost pose. The gate opens `MASCOT_RESUME_GRACE_S` 0.25 s after the reading is back
+  (the readings the tell-tales judge come in other frames, and a happy face must not
+  come up ahead of a red tell-tale). Its verdict is `MascotPose`'s `valid` and
+  `MascotMood`'s `boost_valid` (no happy; the alert still works); `MascotMood`'s `valid`
+  is `not can_stale` — in a dropout the row's engine tell-tales are dark, and the face
+  is neutral at once, hold dropped. **Unmeasured: how often the ECU broadcasts MAP**
+  (dump.txt has no timestamps; MAP is in it as often as RPM). If the character ever
+  rests under steady boost on the car, look there first — the gate needs one MAP frame
+  per 3 s.
+  Consequence of the alert rule: the open `EGT_HOT_C` = 750 °C question (pre-turbine
+  probes run 800–950 °C) would also put the face in alert on every pull — settle that
+  threshold first if the EGT pill blinks under boost. The demo never alerts (its row is
+  dark). Without `alert.*` art the neutral image (or the clip's rest pose) is shown and
+  the slot's red pulse ring is the signal. With a clip installed the mood only matters
+  for that alert state — neutral/happy are the pose's job.
+- **Files:** `qml/MascotLayout.qml` (grid + the `Primary` readout component),
+  `qml/Mascot.qml` (the slot), `qml/MascotRing.qml` (boost ring, 4 `Shape`s — same cost
+  class as the street gauges' arcs), `qml/MascotTach.qml` (LEDs + RPM bar),
+  `qml/MascotVital.qml` (grid cell), `mascot_art.py` (artwork loader + frame provider),
+  `decisions.py` (`MascotGate`, `MascotMood`, `MascotPose`, `mascot_alert`,
+  `map_fresh`). Every readout goes through one gate, `showing: sensors.live &&
+  !sensors.can_stale` ("—", bars empty, LEDs dark). Oil-pressure and fuel-level digits
+  take their red from the tell-tale's own verdict (`sensors.pill_active`), BATTERY from
+  the bridge's `levels.battery` (`decisions.channel_levels`, as on the turbo layouts:
+  0.0 V is "no reading yet" and the dip while cranking is not a flat battery — the bare
+  `< thr.batt_low` it had showed both in red), the rest from `sensors.thr` (shift point
+  and LED start included: `thr.shift_rpm` / `thr.shift_start_rpm`) — the only numbers
+  in the QML are the redline mark 5500 and the oil-temp 120, both mirroring the street
+  layout. `MediaToast` keeps its default bottom-left strip on this layout (nothing in it
+  reaches below y = 662). **Stills are decoded off the GUI thread** (`asynchronous`,
+  one file at a time, the one the mood wants first — three 4096 px PNGs used to put
+  1.2–1.4 s in front of the first frame, now 0.10–0.16 s); the slot shows a still only
+  once it is decoded and never the placeholder in its place, so with stills the slot
+  can be empty for the first moment after boot. A hidden slot animates nothing: every
+  Behavior and animation in `Mascot.qml` is gated on `visible`.
+- **Boot self-test (added 2026-12-26, when it became the boot layout — every other
+  layout sweeps, and this one sat blank for 5 s):** on the shared intro timing the RPM
+  bar with its LEDs and the boost ring run 0 → full scale → 0, and the clip runs once
+  rest → boost pose → rest with them (`Mascot.selfTest` 0..1; stills and the placeholder
+  do nothing); the digits stay "—" until live. It is TurboLayout's pattern line for line
+  (`introPos` / `introDone`, the `SequentialAnimation` keyed on `layout.visible`, the
+  `onLiveChanged` hook) and inherits its rules: only a slot on screen at boot plays it,
+  it finishes on its own clock, and a slot re-shown during boot starts over — so after a
+  layout switch INSIDE the first 5 s the bar/ring can still be sweeping for up to ~3 s
+  while the digits are already live (same as turbo/cockpit; boot-only). **Trap found
+  doing it:** the bar and ring smooth their value with a `Behavior`, and a Behavior
+  restarts at every change — fed a value that changes every frame (the sweep) it never
+  gets anywhere (bar frozen, then a jump). Hence `smoothed` on both: the sweep is drawn
+  as it comes, live data gets the Behavior. **The hand-over has its own flag,
+  `introSmooth`, set by `introEnd()` BEFORE `introDone`** — bound to `introDone` itself
+  the Behaviors were still off in the moment the value changed, so a sweep that ended
+  with the engine data already there (a slow start, a slot shown late) jumped to the
+  live value in one frame; and the character waits on its rest pose during the test
+  (`Mascot.testing`) and walks up to the live pose from there. The shift indication
+  (strobe, SHIFT caption, red gear box) is live-data only; the self-test lights the bar
+  and LEDs solid red at the top.
+- **Adding a layout is two edits:** a name in `decisions.LAYOUT_NAMES` + one
+  `LayoutSlot { name: "…" }` in `qml/Main.qml` (slots find their place by name; the
+  carousel is n-slot). Verified by a full lap + wrap through `bridge.next_layout()` with
+  no `LAYOUT` env: boots `mascot`, then turbo → street → detail → map → cockpit → mascot
+  → turbo, every switch slides up and settles on the right slot. **When the two edits
+  disagree the journal says so once at startup** (`Main.qml`'s `checkSlots()`):
+  `qml: Main.qml: LayoutSlot "x" is not in decisions.LAYOUT_NAMES (…): it is never
+  shown` (such a slot stays hidden — it used to be drawn on top of the last layout),
+  `… layout "x" of decisions.LAYOUT_NAMES has no LayoutSlot: it is an empty screen`,
+  `… more than one LayoutSlot is named "x": they are drawn over each other`.
+- **Verified headlessly only** (the Linux recipe above; fed states, boost sweeps, the
+  bench demo, the boot intro and full layout laps, with the real 30-frame clip, with
+  stills and with no artwork: zero QML warnings). Repaints with constant data are 0/s —
+  at rest, at part boost and at full boost alike, since a held pose is a still image —
+  ~31/s while an alert blinks, 7–9/s while the shift strobe runs, and the hidden layout
+  adds nothing to the other layouts' frame counts, with a clip installed too. The sheet
+  decodes bit-exact in Qt 6.7.3 and is cut in ~0.13 s on x86.
+  **Three rounds of code review (2026-12-26): every finding was checked by a second,
+  independent agent before anything was changed, and every batch of fixes was checked
+  again by agents that had not written it.** What they changed is described where it
+  lives: the loader rules, the hold band, the one-sided mood delay, the red-only alert
+  and its hold, `MascotGate`, the hand-over from the boot sweep, the hidden slot, the
+  stills decoded off the GUI thread, `checkSlots()`.
+  **Pending — nothing of this layout has run on the Pi:** eyes on the real panel; the
+  Pi's frame budget during a pull (the ring re-tessellates per boost change and the pose
+  steps up to 50 times a second — check `./logs.sh` for anything unusual); the boot
+  sweep on the Pi (30 frame textures of 1 MB each are first uploaded during it — should
+  be nothing on a Pi 5, unmeasured) and the sheet's cut time there (the `cut in …s` of
+  the journal line; it is in front of the first frame); and the real MAP signal — its
+  ripple (if the pose trembles, raise `MASCOT_POSE_SLACK_BAR` / `_SMOOTH_S`) and how
+  often the ECU sends it (`MascotGate`).
+  **First deploy, step by step** (the turbo and cockpit layouts go out with it for the
+  first time too):
+  1. The working copy must hold the clip: `mascot/mascot.png` (git-ignored — it does
+     not come with a pull; delete any `mascot/mascot.webp`, the Pi cannot read it).
+  2. `./deploy.sh --status` (expect read-only), then `./deploy.sh`. It prints
+     `character artwork: mascot.png (id a4e022bb)`.
+  3. `./logs.sh`: `[mascot] mascot.png: 30 frames 500x500, 50.0 fps, full frame, cut
+     in …s, id a4e022bb` — the same id, or the Pi is not showing the file just sent;
+     `[boot] first frame at uptime …` (7.7–7.9 s before this layout; the cut time is
+     in it now); no `qml:` line, no traceback, 0 restarts.
+  4. After the first cold boot, in a `--no-ro` window: regenerate
+     `tools/pi/prefetch.list` (`prefetch_tool.py gen`) — the Barlow fonts, the new QML,
+     `mascot_art.py` and the sheet are not in it. End with `./deploy.sh --ro`.
+  Scratchpad-only checks used (not in the repo): `t_pose.py` (148 checks: ramps, held
+  pressures, launch, ripple shapes for 30/48/72 frames, the hold band, alert hold, the
+  gate, mood with and without a boost reading), `t_bridge.py` (the wired bridge: fed
+  states through `SensorBridge.tick()`, with a clip / stills / no artwork, `DEV` on and
+  off), `t_mascot_art.py` (213 checks: delay rule, frame ranges read once, the budget
+  on a fake clock, single-frame and mis-named files, every loader stage failing, GIFs
+  cut at every kind of place with and without zeros behind the cut, a frame built to
+  decode for 14 s, a non-UTF-8 file name, exact decode), `t_sheet_cases.py` (49: grids,
+  `"frames"`, empty squares, damaged PNGs), two fuzzers (mutated GIFs / sheets /
+  `mascot.json`: must never raise, never show a frame that is not the file's),
+  `t_selftest.py` (the boot sweep in five boot situations: stay / slot hidden at boot /
+  leave mid-sweep / switch in during the intro / a whole lap mid-sweep — each must end
+  showing live data), `t_handover.py` (the sweep ending with live data already there),
+  `t_hidden.py` / `t_reshow.py` (a hidden slot repaints nothing and comes back on the
+  right frame), `t_rest.py` (alert and dropout: at rest within 0.2 s), `t_stills.py`,
+  `t_batt.py`, `t_slots.py`, `capture.py --sweep`, and `record.py` (the video recipe at
+  the top of this file, as a script).
 
 ## Boot time (measured + trimmed 2026-10-05)
 
@@ -373,10 +750,14 @@ was cycled back to stock. Rebuild from these notes:
   owner rejected touch input (fingerprints on the display). **Live-verified 2026-07-30** —
   the owner fired it 6 times in a row on the real stalk (first tries were rapid flicks,
   which correctly did NOT fire; flash-then-hold fired every time).
-- **Order:** street → detail → map → turbo → cockpit → street (`decisions.LAYOUT_NAMES`;
-  `LAYOUT=<name>` in the launcher env picks the boot layout). Main.qml's carousel is
+- **Order (owner's, 2026-12-26):** mascot → turbo → street → detail → map → cockpit →
+  mascot (`decisions.LAYOUT_NAMES`). **The dash boots into the first one** (`mascot`;
+  `STARTUP_LAYOUT` defaults to `LAYOUT_NAMES[0]` — it used to be a hard-coded "street")
+  unless `LAYOUT=<name>` in the launcher env picks another. Main.qml's carousel is
   n-slot and each `LayoutSlot { name: ... }` finds its place by name — a new layout is
-  a LAYOUT_NAMES entry + a slot.
+  a LAYOUT_NAMES entry + a slot, and reordering is a one-line edit of the list (nothing
+  in QML or Python depends on a layout's index; `MediaToast` and friends go by
+  `sensors.layout_name`).
 
 ## The turbo layouts (`turbo` / `cockpit`, 2026-10-22 — NOT deployed yet)
 
@@ -748,8 +1129,8 @@ was cycled back to stock. Rebuild from these notes:
 
 ## The UI (QML build, 2026-08-04; the only build since 2026-08-07)
 
-A Qt Quick cluster — five layouts (street / detail / map / turbo / cockpit — the last two
-see "The turbo layouts"), tell-tales incl. bulb check,
+A Qt Quick cluster — six layouts (mascot / turbo / street / detail / map / cockpit, in
+carousel order — see "The mascot layout" and "The turbo layouts"), tell-tales incl. bulb check,
 intro sweeps, demo mode, flash-and-hold gesture. (There is no bottom alarm banner —
 removed 2026-08-05, owner's call — the critical alarms blink in the tell-tale row; the
 owner's own turbo mockups brought a top alert banner back for those two layouts only. The
@@ -757,7 +1138,7 @@ map HUD has no coords readout, and shows the top-left NowPlaying.) **DEPLOYED
 2026-08-06: it is the car's boot service** (installed by `tools/pi/make_permanent.sh`;
 launcher env: eglfs + `tools/pi/eglfs_kms.json` → /dev/dri/card1, `QSG_RENDER_LOOP=basic`,
 `CAN_DEBUG=false`; map redraw ~2 ms/frame on the Pi). Notable behaviours: layouts
-switch via an infinite vertical carousel slide (300 ms; every switch slides up — a
+switch via an infinite vertical carousel slide (600 ms; every switch slides up — a
 continuous `carouselPos` only ever advances and slots sit at wrapped offsets), the view
 runs 4x MSAA, and night mode is **palette-level** —
 `Theme.d()` dims informational colours to ~45% while tell-tales, alarms, the shift

@@ -36,15 +36,20 @@ from decisions import (EXIT_GAME, LAYOUT_NAMES, NO_CAN_DEMO_DELAY,
                        alert_banner, channel_levels,
                        INTRO_PAUSE_MS, INTRO_SWEEP_MS, INTRO_GAUGE_HOLD_MS,
                        INTRO_DIAL_HOLD_MS, INTRO_RETURN_MS, MEDIA_ART_ICON,
-                       PILLS, BulbCheck, MediaToast, PeakTracker, acc_active,
-                       THRESHOLDS, can_stale, clock_text, compute_pills,
-                       demo_allowed, gamepad_present, gps_banner, lambda_state,
+                       MASCOT_REST_HURRY,
+                       PILLS, BulbCheck, MascotGate, MascotMood, MascotPose,
+                       MediaToast, PeakTracker,
+                       THRESHOLDS, acc_active, can_stale,
+                       clock_text, compute_pills, demo_allowed,
+                       gamepad_present, gps_banner, lambda_state, map_fresh,
+                       mascot_alert,
                        startup_index, wifi_connected)
 from map_geometry import StreetNamer
 from model import SensorState
 from demo import DemoFeed
 from gesture import FlashHold
 from map_item import MapItem
+from mascot_art import MascotArt, PROVIDER_ID as MASCOT_PROVIDER
 from ring_item import RingItem
 
 DEV = os.environ.get('DEV', 'true').lower() == 'true'
@@ -187,6 +192,17 @@ class SensorBridge(QObject):
     alert_textChanged = Signal()
     alert_text = Property(str, lambda s: s._alert_text,
                           notify=alert_textChanged)
+    # mascot layout: the character's expression (decisions.MascotMood —
+    # "neutral" off boost / "happy" on boost / "alert" under a red blinking
+    # pill)
+    mascot_moodChanged = Signal()
+    mascot_mood = Property(str, lambda s: s._mascot_mood,
+                           notify=mascot_moodChanged)
+    # ...and, with an animated clip installed, which of its frames is up
+    # (decisions.MascotPose: 0 = rest pose .. last = full boost)
+    mascot_frameChanged = Signal()
+    mascot_frame = Property(int, lambda s: s._mascot_frame,
+                            notify=mascot_frameChanged)
     # readout colour thresholds (decisions.THRESHOLDS): the tiles never
     # hard-code a number the tell-tales could disagree with
     thr = Property('QVariantMap', lambda s: dict(THRESHOLDS), constant=True)
@@ -210,6 +226,19 @@ class SensorBridge(QObject):
                     constant=True)
     intro = Property('QVariantMap', lambda s: dict(_INTRO_QML), constant=True)
     media_art_icon = Property(int, lambda s: MEDIA_ART_ICON, constant=True)
+    # owner-supplied character artwork (mascot_art.py; resolved once at
+    # startup — restart the app after changing the files): one still per
+    # mood ("" = none), and the animated clip's cut frames, which QML loads
+    # as image://mascot/<n> (count 0 = no clip). The clip's map also carries
+    # how it is played: its own frame rate, and how much faster the walk
+    # back to the rest pose runs when it has to rest at once
+    # (decisions.MASCOT_REST_HURRY).
+    mascot_art = Property('QVariantMap', lambda s: dict(s._art.stills),
+                          constant=True)
+    mascot_clip = Property('QVariantMap',
+                           lambda s: dict(s._art.clip,
+                                          rest_hurry=MASCOT_REST_HURRY),
+                           constant=True)
 
     active_layout = Property(int, lambda s: s._active_layout,
                              notify=layoutChanged)
@@ -263,12 +292,22 @@ class SensorBridge(QObject):
         self._alert_level = LEVEL_OK
         self._alert_text = ""
         self._can_stale = False
+        self._mascot_gate = MascotGate()
+        self._mascot = MascotMood()
+        self._mascot_mood = "neutral"
+        self._pose = MascotPose()
+        self._mascot_frame = 0
+        self._art = MascotArt()
         self._prev = {}   # last-emitted value per property (change detection)
 
         # boot bulb check: chase down the row + all-on, timed to end with the
         # gauges' startup sweep (RENDER_START_DELAY), cancelled by real CAN
         self._boot_t0 = time.monotonic()
         self._bulb = BulbCheck(RENDER_START_DELAY)
+
+    def mascot_frames(self):
+        """A new image provider serving the mascot clip's frames to QML."""
+        return self._art.provider()
 
     @Slot()
     def next_layout(self):
@@ -360,6 +399,27 @@ class SensorBridge(QObject):
             self._levels = channel_levels(state)
             self._alert_level, self._alert_text = alert_banner(
                 state, self._levels)
+            # The mascot reacts to the boost only while that reading is
+            # real: the demo feeding it this very tick, or a MAP frame from
+            # the ECU recent enough (a live bus is not enough: the EGT-4
+            # module and the fuel sender keep it alive on their own).
+            # Its alert is the tell-tale row's own verdict and needs no
+            # boost: it shows whenever the row does, so the two cannot
+            # disagree (in a CAN dropout the row's engine tell-tales are
+            # dark, and the character rests at neutral). The demo keeps
+            # the row dark (see _set_pills), so it never alerts the mascot
+            # either. The pose rests for as long as the mood says "alert"
+            # (the mood debounces it), so those two always agree as well.
+            usable = demo_t is not None or (
+                not self._can_stale and map_fresh(state))
+            fresh = self._mascot_gate.sample(now, usable)
+            self._mascot_mood = self._mascot.sample(
+                now, state.map,
+                alert=demo_t is None and mascot_alert(self._pill_active),
+                valid=not self._can_stale, boost_valid=fresh)
+            self._mascot_frame = self._pose.sample(
+                now, state.map, len(self._art.frames),
+                valid=fresh and self._mascot_mood != "alert")
 
         self._emit_changes()
 
@@ -381,6 +441,8 @@ class SensorBridge(QObject):
                         ("levels", self._levels),
                         ("alert_level", self._alert_level),
                         ("alert_text", self._alert_text),
+                        ("mascot_mood", self._mascot_mood),
+                        ("mascot_frame", self._mascot_frame),
                         ("can_stale", self._can_stale),
                         ("night", bool(state.night)),
                         ("live", self._live),
@@ -439,6 +501,9 @@ def create_app(state):
 
     bridge = SensorBridge(state)
     view = QQuickView()
+    # the mascot clip's frames (the engine takes ownership of the provider;
+    # the bridge keeps the frames themselves alive)
+    view.engine().addImageProvider(MASCOT_PROVIDER, bridge.mascot_frames())
     # 4x MSAA smooths every drawn edge (arcs, ticks, needles, map ribbons).
     # Well within the Pi's V3D budget at 1920x720, but check the journal's
     # [map] redraw log after first deploy anyway.
