@@ -69,6 +69,31 @@ QtObject {
     readonly property color gaugeSub: d(Qt.rgba(0.353, 0.651, 0.918, 0.85))
     readonly property color gaugeUnit: d(Qt.rgba(0.353, 0.651, 0.918, 0.40))
 
+    // turbo layouts (TurboLayout / CockpitLayout — the owner's "Turbo Dash"
+    // mockups). Status colours (warn/crit fills, shift light) stay
+    // full-brightness at night like the tell-tales; the rest dims.
+    readonly property color turboBg: "#07090b"
+    readonly property color turboPaper: d("#f2f2f3")
+    readonly property color turboInk: "#1d1f20"
+    readonly property color turboOnCrit: "white"
+    readonly property color turboLabel: d("#94bce3")
+    readonly property color turboSteel: d("#749dc4")
+    readonly property color turboShift: "#749dc4"
+    readonly property color turboWarn: "#fab72a"
+    readonly property color turboCrit: "#ee343b"
+    readonly property color turboHairline: d(Qt.rgba(0.949, 0.949, 0.953, 0.10))
+    readonly property color turboOutline: d(Qt.rgba(0.949, 0.949, 0.953, 0.30))
+    readonly property color turboTick: d(Qt.rgba(0.949, 0.949, 0.953, 0.35))
+    readonly property color turboSegOff: d(Qt.rgba(0.949, 0.949, 0.953, 0.04))
+    readonly property color turboSegEdge: d(Qt.rgba(0.949, 0.949, 0.953, 0.18))
+    readonly property color cockpitBgCore: "#0d1620"
+    readonly property color cockpitBgEdge: "#05070a"
+    readonly property color cockpitCard: d(Qt.rgba(0.949, 0.949, 0.953, 0.045))
+    readonly property color cockpitTrack: d(Qt.rgba(0.949, 0.949, 0.953, 0.07))
+    readonly property color cockpitZone: d(Qt.rgba(0.8627, 0.2353, 0.1961, 0.55))
+    readonly property color cockpitTick: d(Qt.rgba(0.949, 0.949, 0.953, 0.55))
+    readonly property color cockpitPeak: d(Qt.rgba(0.949, 0.949, 0.953, 0.60))
+
     // fonts (paths relative to this file, so cwd doesn't matter)
     readonly property FontLoader _mono: FontLoader { source: "../fonts/ShareTechMono-Regular.ttf" }
     readonly property FontLoader _light: FontLoader { source: "../fonts/Compagnon-Light.otf" }
@@ -89,6 +114,18 @@ QtObject {
     // the Kivy build shows.)
     readonly property string fontBold: _medium.name
     readonly property string fontIcons: _icons.name
+    // turbo layouts. Unlike Compagnon, Barlow's weights are labelled right:
+    // the two condensed files load as ONE family "Barlow Condensed"
+    // (Regular 400 + SemiBold 600) and the two Barlow files as "Barlow"
+    // (Regular 400 + Medium 500). Pick the face with font.weight —
+    // Font.Normal / Font.DemiBold, Font.Normal / Font.Medium — never
+    // font.bold (it would synthesize bold over the nearest face).
+    readonly property FontLoader _condensed: FontLoader { source: "../fonts/BarlowCondensed-SemiBold.ttf" }
+    readonly property FontLoader _condensedRegular: FontLoader { source: "../fonts/BarlowCondensed-Regular.ttf" }
+    readonly property FontLoader _barlow: FontLoader { source: "../fonts/Barlow-Medium.ttf" }
+    readonly property FontLoader _barlowRegular: FontLoader { source: "../fonts/Barlow-Regular.ttf" }
+    readonly property string fontCondensed: _condensed.name
+    readonly property string fontBarlow: _barlow.name
 
     // window / centre card constants
     readonly property int windowWidth: 1920

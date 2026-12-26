@@ -61,7 +61,17 @@ SOURCE_GATE = {
 # Status / special DataIDs handled below in _apply().
 DATAID_GEAR = 0x0011        # signed gear (Note 2)
 DATAID_LAUNCH = 0x0008      # ECU launch mode (2-step / 3-step / burnout): nonzero = armed
-DATAID_FAN = 0x004D         # ECU Eletro Fan (Note 7: 0 = off, 1 = on)
+# Radiator fan: NOT the "ECU Eletro Fan" measure 0x004D — the real ECU streams
+# it as 1 whenever it is powered (engine off, coolant 17 °C, in captures
+# months apart) while the outputs bitmask says every output is off, so it is
+# not the output state (fan-function enabled, most likely). The fan relay is
+# on gray output 3, which is bit 2 of the "Generic outputs state" bitmask
+# (Note 9: bit N = Output N+1). Both are logged on change for verification
+# the first time the fan actually runs.
+DATAID_FAN = 0x004D         # ECU Eletro Fan (logged only)
+DATAID_OUTPUTS = 0x0152     # Generic outputs state bitmask
+FAN_OUTPUT_BIT = 2          # gray output 3
+_dbg_last = {}
 DATAID_DAYNIGHT = 0x0153    # "Day/Night state" (Note 12: 0 = day, 1 = night).
                             # NOT 0x007D — that's the day/night *button* state
                             # and is "Internal use only" (never broadcast);
@@ -136,8 +146,16 @@ def _apply(state, measures, product_type=None):
             updates["gear_label"] = GEAR_LABEL.get(val, "-")   # never a 6-char number in the hub
         elif did == DATAID_LAUNCH:
             updates["two_step"] = (val != 0)
+        elif did == DATAID_OUTPUTS:
+            updates["radiator_fan"] = bool(raw & (1 << FAN_OUTPUT_BIT))
+            if _dbg_last.get(did) != raw:
+                _dbg_last[did] = raw
+                print(f"[can] outputs bitmask -> {raw:#06x} (fan bit {FAN_OUTPUT_BIT}: "
+                      f"{'on' if raw & (1 << FAN_OUTPUT_BIT) else 'off'})", flush=True)
         elif did == DATAID_FAN:
-            updates["radiator_fan"] = (val != 0)
+            if _dbg_last.get(did) != raw:
+                _dbg_last[did] = raw
+                print(f"[can] eletro-fan measure 0x004D -> {raw}", flush=True)
         elif did == DATAID_DAYNIGHT:
             updates["night"] = (val == 1)
     if updates:
@@ -216,7 +234,8 @@ def read_can(interface="socketcan", channel="can0", state=None):
 # --- Discovery logger: dump unmapped real-time measures (find fan, day/night) ---
 RT_NAMES = {did: f[0] for did, f in MEASURE_MAP.items()}
 RT_NAMES.update({DATAID_GEAR: "gear", DATAID_LAUNCH: "launch/2step",
-                 DATAID_FAN: "radiator_fan", DATAID_DAYNIGHT: "day/night"})
+                 DATAID_FAN: "eletro_fan_measure", DATAID_OUTPUTS: "outputs",
+                 DATAID_DAYNIGHT: "day/night"})
 
 
 def log_realtime(interface="socketcan", channel="can0"):

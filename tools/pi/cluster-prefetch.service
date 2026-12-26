@@ -1,0 +1,23 @@
+# cluster-prefetch.service — warm the page cache with the cluster's working
+# set as early as systemd allows. Installed by tools/pi/setup_fastboot.sh.
+[Unit]
+Description=Prefetch the gauge cluster's libraries into the page cache
+DefaultDependencies=no
+# the files live on the root fs, which is mounted before systemd starts;
+# deliberately NOT ordered against can-cluster.service — nothing waits on it
+
+[Service]
+# oneshot+RemainAfterExit: the first boot with this unit showed it activated
+# twice (once at systemd start, again when sysinit.target was reached) — as
+# a oneshot that stays active the second activation is a no-op
+Type=oneshot
+RemainAfterExit=yes
+# I/O priority: the tool drops ITSELF to the idle class once Python is up
+# (IOSchedulingClass=idle here made the interpreter start 0.8 s late behind
+# other readers). Without idle priority the 166 MB of queued reads saturated
+# the SD for 2 s and delayed every other unit — first frame did not move.
+ExecStart=/usr/bin/python3 -S -E /home/lucas/can-cluster/tools/pi/prefetch_tool.py run
+StandardOutput=journal
+
+[Install]
+WantedBy=sysinit.target

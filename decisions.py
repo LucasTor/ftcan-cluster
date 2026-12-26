@@ -37,24 +37,23 @@ BATT_LOW_V = 11.5              # battery readout turns red
 # by design (every lift-off), so "lean" only means something with the
 # throttle open.
 LEAN_MIN_TPS = 5.0             # % TPS above which a lean reading is a warning
+# Shift point (shift lights flash, rpm readouts go red) and where the shift
+# light starts filling — every layout reads these via `sensors.thr`.
+SHIFT_RPM = 6000
+SHIFT_LIGHT_START_RPM = 3500
 # Readout colour thresholds, mirrored to QML as `sensors.thr` so the tiles
 # and the tell-tales can never disagree.
 THRESHOLDS = {
     "temp_warn": TEMP_WARN_C, "iat_warn": IAT_WARN_C,
     "boost_warn": BOOST_WARN_BAR, "batt_low": BATT_LOW_V,
     "egt_hot": EGT_HOT_C,
+    "shift_rpm": SHIFT_RPM, "shift_start_rpm": SHIFT_LIGHT_START_RPM,
 }
 
 # --- timing ---
 # After this many seconds with no CAN frame, run the animated demo loop so the
 # cluster shows live values on a bench / when not connected to the car.
 NO_CAN_DEMO_DELAY = 3.0
-# Once CAN has been seen this boot, a silence shorter than this is a dropout
-# (CANable USB flap, seen live 2026-08-09), not the car turning off: the
-# gauges stay up with the engine readouts blanked (see can_stale) instead
-# of the dash falling into the media screen mid-drive. Cost: the media
-# screen appears this long after the engine is switched off at ACC.
-CAN_LOSS_GRACE = 10.0
 
 # --- ACC mode (the Pi is powered from ACC; the ECU from the ignition line) ---
 # With the key at ACC only, the ECU is dead: no ignition sense, no CAN. The
@@ -64,11 +63,12 @@ CAN_LOSS_GRACE = 10.0
 
 
 def acc_active(state):
-    """True when the car is in ACC only (ignition line dead, CAN silent)."""
-    if state.io.ignition:
-        return False
-    grace = CAN_LOSS_GRACE if state.can_seen() else NO_CAN_DEMO_DELAY
-    return state.since_can() > grace
+    """True when the car is in ACC only: the ignition line is the sole
+    authority (owner's call 2026-09-29, once the wire was verified on GPIO 19).
+    Key off -> media screen at once; key on -> gauges. CAN activity is NOT a
+    fallback: with a broken ignition wire the dash shows the media screen even
+    while driving, so keep that wire healthy."""
+    return not state.io.ignition
 
 
 def can_stale(state):
@@ -189,7 +189,10 @@ def gps_banner(state):
 
 
 # --- layouts ---
-LAYOUT_NAMES = ["street", "detail", "map"]
+# Carousel order (the stalk gesture / 'L' key advance through it). The two
+# turbo layouts are the owner's "Turbo Dash" mockups: a grid race dash and
+# a twin-dial cockpit.
+LAYOUT_NAMES = ["street", "detail", "map", "turbo", "cockpit"]
 STARTUP_LAYOUT = os.environ.get("LAYOUT", "street")
 
 
@@ -233,7 +236,7 @@ def compute_pills(state):
 
     Values are truthy/falsy; the lambda pill returns a colour name ("red" for
     lean / "amber" for over-rich) that overrides its default colour. Only
-    signals we actually have are wired; BATT stays dark until a source exists,
+    signals we actually have are wired (BATT follows the alternator lamp line),
     which keeps the cluster calm rather than showing warnings we can't
     substantiate.
     """
@@ -252,10 +255,10 @@ def compute_pills(state):
         "oil":   engine and state.rpm > MIN_RUNNING_RPM
                  and 0 < state.oil_pressure_bar < OIL_WARN_BAR,
         "fuel":  engine and 0 < state.fuel_level < FUEL_LOW_PCT,
-        "fan":   engine and state.radiator_fan,
+        "fan":   io.fan,          # relay-coil sense on GPIO (the ECU does not broadcast it)
         "2step": engine and state.two_step,
         "brake": io.parking_brake,
-        "batt":  False,
+        "batt":  io.alternator,   # alternator warning line via GPIO (like the bulb)
     }
 
 
@@ -274,6 +277,86 @@ def compute_alarms(state):
     if max(state.egt1, state.egt2, state.egt3, state.egt4) > ALARM_EGT_C:
         alarms.append("EGT")
     return alarms
+
+
+# --- turbo layouts: per-channel severity + the alert banner ---
+# The turbo/cockpit layouts fill a readout's tile amber (warning) or red
+# (critical) and spell the worst ones out in a banner. The levels reuse the
+# tell-tale / readout thresholds above — never new numbers, and not the
+# unused ALARM_* tier — so a tile is red exactly when the cluster already
+# shows that channel red (the red pill, or the detail tile turning red) and
+# amber only where it already shows amber (rich mixture, intake air).
+LEVEL_OK, LEVEL_WARN, LEVEL_CRIT = 0, 1, 2
+LEVEL_KEYS = ("boost", "lambda", "oil", "coolant", "iat", "egt",
+              "fuel_press", "battery")
+# banner order: engine-killers first — the cockpit's pill only fits two or
+# three entries before it elides
+ALERT_ORDER = ("oil", "coolant", "egt", "lambda", "boost", "battery",
+               "iat", "fuel_press")
+
+
+def channel_levels(state):
+    """{channel: LEVEL_*} for the turbo layouts' tiles. All OK while CAN is
+    stale (frozen values must not light anything — same rule as the
+    tell-tales); a zero oil/battery reading means "no sender" and never
+    alarms, and the cranking voltage dip isn't a low battery. fuel_press has
+    no threshold: a low-fuel-pressure check needs the car's base pressure
+    and regulator rate, which nobody has measured yet."""
+    if can_stale(state):
+        return dict.fromkeys(LEVEL_KEYS, LEVEL_OK)
+    lam = lambda_state(state)
+    oil = state.oil_pressure_bar
+    egt = max(state.egt1, state.egt2, state.egt3, state.egt4)
+    cranking = 0 < state.rpm <= MIN_RUNNING_RPM
+
+    def crit(on):
+        return LEVEL_CRIT if on else LEVEL_OK
+
+    return {
+        "boost": crit(state.map > BOOST_WARN_BAR),           # detail tile red
+        "lambda": (LEVEL_CRIT if lam == "lean"               # pill red / amber
+                   else LEVEL_WARN if lam == "rich" else LEVEL_OK),
+        "oil": crit(state.rpm > MIN_RUNNING_RPM              # the OIL pill
+                    and 0 < oil < OIL_WARN_BAR),
+        "coolant": crit(state.engine_temp > TEMP_WARN_C),    # the TEMP pill
+        "iat": LEVEL_WARN if state.air_temp > IAT_WARN_C else LEVEL_OK,
+        "egt": crit(egt > EGT_HOT_C),                        # the EGT pill
+        "fuel_press": LEVEL_OK,
+        "battery": crit(0 < state.battery < BATT_LOW_V and not cranking),
+    }
+
+
+def _alert_text(key, state):
+    """One banner entry, worded like the mockup (units only for °C)."""
+    if key == "boost":
+        return f"OVERBOOST {state.map:.2f}"
+    if key == "lambda":
+        verdict = "LEAN" if lambda_state(state) == "lean" else "RICH"
+        return f"{verdict} MIXTURE {state.lambda_afr:.2f}"
+    if key == "oil":
+        return f"LOW OIL PRESSURE {state.oil_pressure_bar:.1f}"
+    if key == "coolant":
+        return f"COOLANT HOT {state.engine_temp:.0f}°C"
+    if key == "iat":
+        return f"IAT HIGH {state.air_temp:.0f}°C"
+    if key == "egt":
+        egt = max(state.egt1, state.egt2, state.egt3, state.egt4)
+        return f"EGT HIGH {egt:.0f}°C"
+    if key == "fuel_press":
+        return f"FUEL PRESSURE LOW {state.fuel_pressure_bar:.1f}"
+    return f"LOW VOLTAGE {state.battery:.1f}"
+
+
+def alert_banner(state, levels):
+    """(level, text) for the turbo layouts' banner: every critical channel —
+    or, with none, every warning — worst first (ALERT_ORDER); (LEVEL_OK, "")
+    when calm."""
+    for level in (LEVEL_CRIT, LEVEL_WARN):
+        hits = [_alert_text(k, state) for k in ALERT_ORDER
+                if levels.get(k) == level]
+        if hits:
+            return level, " · ".join(hits)
+    return LEVEL_OK, ""
 
 
 class BulbCheck:

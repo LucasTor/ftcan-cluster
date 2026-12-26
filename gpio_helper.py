@@ -11,16 +11,36 @@ class Pin(Enum):
     RIGHT_INDICATOR = 16
     CHOKE = 13
     PARKING_BRAKE = 5
-    # The ECU's 12V line sensed on the old input B: the Pi runs off ACC, so
-    # this is what says the car is ON (vs. ACC-only head-unit mode). If the
-    # wire lands on another input, rename that one instead (`./logs.sh gpio`).
-    IGNITION = 20
-    D = 19
-    E = 26
+    # The ECU's 12V line sensed on a spare input: the Pi runs off ACC, so
+    # this is what says the car is ON (vs. ACC-only head-unit mode).
+    # Journal 2026-09-29: this input follows the key (ON from key-on through
+    # cranking and idle, off at key-off) — the wires landed swapped vs. the
+    # first guess (ignition on old D, alternator on old B).
+    IGNITION = 19
+    # Alternator charge state, via a ready-made PC817 module (input GND-
+    # referenced) sensing D+ on the alternator side of the 33 ohm excitation
+    # resistor: module input on = D+ high = CHARGING. The field must read
+    # True = NOT charging (lights the BATT pill like the lamp), so depending
+    # on the module's output polarity it is in INVERTED (2026-09-29: raw
+    # reading off with key on / engine off, so inverted = lamp lit there).
+    # Whether it trips once the alternator charges is still to be seen
+    # with the engine running — if the pill never goes out, the module is
+    # not seeing D+ high (wire its input across the 33 ohm instead).
+    ALTERNATOR = 20
+    # Radiator-fan relay coil sensed through a PC817 module (same pattern as
+    # the alternator): the ECU broadcasts NOTHING that follows the fan output
+    # (verified 2026-09-29 across relay on/off with a live 90 s trace), so
+    # the FAN pill reads this wire. Unwired = pull-up = off = pill dark.
+    # Polarity depends on the module: if it reads ON with the relay off, add
+    # it to INVERTED.
+    FAN = 26
 
 # Switches read active-low (pull-up + switch to ground) by default. Pins listed
 # here are wired the opposite way and read active-high (inverted).
-INVERTED = {Pin.CHOKE}
+# PARKING_BRAKE: read inverted on the car 2026-09-29 (owner's report).
+# ALTERNATOR: the module senses D+ (high = charging), but the field means
+# "not charging" (lamp lit), so the raw reading is inverted.
+INVERTED = {Pin.CHOKE, Pin.PARKING_BRAKE, Pin.ALTERNATOR}
 
 _gpio_lock = threading.Lock()   # setup and reads never interleave across threads
 _setup_done = False

@@ -60,6 +60,7 @@ class DemoFeed:
         state.battery = vals["battery"]
         state.fuel_pressure_bar = vals["fuel_pressure"]
         state.ethanol = vals["ethanol"]
+        state.gear_label = vals["gear"]
         state.egt1, state.egt2, state.egt3, state.egt4 = (
             vals["egt1"], vals["egt2"], vals["egt3"], vals["egt4"])
         self._feed_media(state, t)
@@ -98,6 +99,8 @@ class DemoFeed:
         if self._t0 is None:
             return  # called every live-CAN frame; only act on the transition
         self._t0 = None
+        if state is not None:
+            state.gear_label = "N"   # the ECU's gear frame takes it from here
         # the fake track must not linger once real CAN takes over
         if self._media_owned and state is not None:
             self._clear_media(state)
@@ -123,12 +126,14 @@ def simulate(t):
     speed, rpm, boost, lam = 0.0, 900.0, -0.5, 0.99
     coolant, intake, oil, fuel = 80.0, 36.0, 3.2, 64.0
     ign = 12.0   # ignition timing, ° BTDC
+    gear = "N"
 
     if t < 2:  # idle
         rpm = 900 + 40 * math.sin(t * 9)
         boost, lam, coolant, intake = -0.5, 0.99, 78, 36
         ign = 12 + 1.5 * math.sin(t * 9)
     elif t < 4:  # 2-step armed
+        gear = "1"
         rpm = 4750 + 220 * math.sin(t * 22)
         boost = _lerp(0.2, 0.7, _ease((t - 2) / 2))
         lam, coolant, intake = 0.90, 84, 42
@@ -138,6 +143,7 @@ def simulate(t):
         speed = _lerp(0, 188, _ease(p))
         lp = ((t - 4) % 2.0) / 2.0
         rpm = _lerp(3700, 6850, lp)
+        gear = str(1 + int((t - 4) / 2.0))   # one gear per rpm sawtooth
         boost = 1.22 + 0.16 * math.sin((t - 4) * 3.0)
         lam, oil = 0.82, 3.6
         coolant, intake = _lerp(88, 104, p), _lerp(44, 63, p)
@@ -146,6 +152,7 @@ def simulate(t):
         p = (t - 10) / 3
         speed = _lerp(188, 118, p)
         rpm = 3000 + 60 * math.sin(t * 4)
+        gear = "5"
         boost, lam, intake = 0.06, 0.95, 56
         coolant = _lerp(104, 101, p)
         ign = 32
@@ -153,6 +160,7 @@ def simulate(t):
         p = (t - 13) / 2
         speed = _lerp(118, 0, _ease(p))
         rpm = _lerp(2600, 900, _ease(p))
+        gear = "4" if speed > 70 else "2" if speed > 20 else "N"
         boost, lam, intake = -0.4, 1.03, 48
         coolant = _lerp(101, 96, p)
         ign = 24
@@ -171,5 +179,6 @@ def simulate(t):
         "battery": 14.1 if rpm > 1200 else 13.6,   # alternator up / idle
         "fuel_pressure": 3.0 + max(0.0, boost),     # 1:1 rising-rate regulator
         "ethanol": 85.0,
+        "gear": gear,
         "egt1": egt[0], "egt2": egt[1], "egt3": egt[2], "egt4": egt[3],
     }

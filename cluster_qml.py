@@ -32,7 +32,8 @@ from PySide6.QtQuick import QQuickView
 
 import dial_spec
 from decisions import (EXIT_GAME, LAYOUT_NAMES, NO_CAN_DEMO_DELAY,
-                       RENDER_START_DELAY,
+                       RENDER_START_DELAY, LEVEL_KEYS, LEVEL_OK,
+                       alert_banner, channel_levels,
                        INTRO_PAUSE_MS, INTRO_SWEEP_MS, INTRO_GAUGE_HOLD_MS,
                        INTRO_DIAL_HOLD_MS, INTRO_RETURN_MS, MEDIA_ART_ICON,
                        PILLS, BulbCheck, MediaToast, PeakTracker, acc_active,
@@ -175,6 +176,17 @@ class SensorBridge(QObject):
     lambda_stateChanged = Signal()
     lambda_state = Property(str, lambda s: s._lambda_state,
                             notify=lambda_stateChanged)
+    # turbo/cockpit layouts: per-tile severity {channel: 0 ok / 1 warn /
+    # 2 crit} and the banner spelling out the worst (decisions.channel_levels)
+    levelsChanged = Signal()
+    levels = Property('QVariantMap', lambda s: s._levels,
+                      notify=levelsChanged)
+    alert_levelChanged = Signal()
+    alert_level = Property(int, lambda s: s._alert_level,
+                           notify=alert_levelChanged)
+    alert_textChanged = Signal()
+    alert_text = Property(str, lambda s: s._alert_text,
+                          notify=alert_textChanged)
     # readout colour thresholds (decisions.THRESHOLDS): the tiles never
     # hard-code a number the tell-tales could disagree with
     thr = Property('QVariantMap', lambda s: dict(THRESHOLDS), constant=True)
@@ -201,6 +213,11 @@ class SensorBridge(QObject):
 
     active_layout = Property(int, lambda s: s._active_layout,
                              notify=layoutChanged)
+    layout_name = Property(str, lambda s: LAYOUT_NAMES[s._active_layout],
+                           notify=layoutChanged)
+    # carousel order: Main.qml places each layout slot by name
+    layout_names = Property('QVariantList', lambda s: list(LAYOUT_NAMES),
+                            constant=True)
 
     def __init__(self, state):
         super().__init__()
@@ -242,6 +259,9 @@ class SensorBridge(QObject):
         self._clock_text = ""
         self._gps_banner = ""
         self._lambda_state = ""
+        self._levels = dict.fromkeys(LEVEL_KEYS, LEVEL_OK)
+        self._alert_level = LEVEL_OK
+        self._alert_text = ""
         self._can_stale = False
         self._prev = {}   # last-emitted value per property (change detection)
 
@@ -271,9 +291,12 @@ class SensorBridge(QObject):
         # ACC head-unit mode (production only — the bench keeps its demo;
         # ACC=true previews). Decided from the very first tick so an ACC
         # boot opens straight into the media screen with no gauge-intro
-        # flash; if the car is actually on, the ignition sense (instant,
-        # once wired) or the first CAN frame (<1s) flips it to the gauges.
-        self._acc = ACC_FORCE or (not DEV and acc_active(state))
+        # flash; the ignition sense alone decides (see decisions.acc_active).
+        acc = ACC_FORCE or (not DEV and acc_active(state))
+        if acc != self._acc:
+            print(f"[acc] {'media screen (ignition off)' if acc else 'gauges (ignition on)'}",
+                  flush=True)
+        self._acc = acc
 
         # playback position for the media screen: extrapolate from the last
         # AVRCP position event while playing (the demo re-writes the position
@@ -334,6 +357,9 @@ class SensorBridge(QObject):
             self._gps_banner = gps_banner(state)
             self._lambda_state = lambda_state(state)
             self._can_stale = can_stale(state)
+            self._levels = channel_levels(state)
+            self._alert_level, self._alert_text = alert_banner(
+                state, self._levels)
 
         self._emit_changes()
 
@@ -352,6 +378,9 @@ class SensorBridge(QObject):
                 getattr(self, name + "Changed").emit()
         for name, v in (("gear_label", "N" if stale else str(state.gear_label)),
                         ("lambda_state", self._lambda_state),
+                        ("levels", self._levels),
+                        ("alert_level", self._alert_level),
+                        ("alert_text", self._alert_text),
                         ("can_stale", self._can_stale),
                         ("night", bool(state.night)),
                         ("live", self._live),
@@ -454,6 +483,21 @@ def run_cluster(state):
         # what gets the handler serviced.
         signal.signal(signal.SIGINT, lambda *_: app.quit())
         view.show()
+
+        # one-shot boot marker: kernel uptime when the first frame hit the
+        # screen — the number every boot-time change is judged by (compare
+        # with the service's "Started" line in the journal). Linux only.
+        def _first_frame(_done=[]):
+            if _done:
+                return
+            _done.append(True)
+            try:
+                with open("/proc/uptime") as f:
+                    up = float(f.read().split()[0])
+            except OSError:
+                return
+            print(f"[boot] first frame at uptime {up:.2f}s", flush=True)
+        view.frameSwapped.connect(_first_frame)
         return app.exec()
     except Exception:
         # full stack into the journal — it's the only diagnostic channel on

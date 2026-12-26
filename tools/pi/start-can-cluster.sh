@@ -51,9 +51,23 @@ game_session() {
     echo "[game] RetroArch ended"
 }
 
+# Run the venv interpreter directly: `poetry run` costs ~1.6 s from a cold SD
+# (0.7 s warm) just to locate the venv and exec python — measured 2026-10-05.
+# The venv is wherever poetry created it (make_permanent.sh installs PySide6
+# into it); fall back to poetry if the glob finds nothing.
+VENV_PY=$(compgen -G "/root/.cache/pypoetry/virtualenvs/can-cluster-*/bin/python" | head -1)
+run_cluster() {
+    if [ -n "$VENV_PY" ]; then
+        "$VENV_PY" start_cluster_qml.py
+    else
+        echo "[launcher] poetry venv not found — falling back to 'poetry run'"
+        /root/.local/bin/poetry run python start_cluster_qml.py
+    fi
+}
+
 cd "$REPO"
 while true; do
-    /root/.local/bin/poetry run python start_cluster_qml.py
+    run_cluster
     rc=$?
     if [ "$rc" -eq 42 ]; then     # decisions.EXIT_GAME
         game_session

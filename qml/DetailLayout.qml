@@ -7,8 +7,8 @@ Item {
     id: layout
     anchors.fill: parent
 
-    readonly property real shiftRpm: 6000
-    readonly property real ledStart: 3500
+    readonly property real shiftRpm: sensors.thr.shift_rpm        // 6000
+    readonly property real ledStart: sensors.thr.shift_start_rpm  // 3500
     readonly property real boost: Math.max(0, sensors.map)
 
     BigDial {

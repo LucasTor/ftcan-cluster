@@ -6,8 +6,10 @@ import QtQuick
 // detail dial's band to y≈676 for x<340). The envelope (fade in / hold /
 // fade out) and the two lines are computed Python-side by
 // decisions.MediaToast; this only renders sensors.toast_*. Hidden on the map
-// layout (it has its own persistent NowPlaying) and in ACC mode (the media
-// screen already shows the same track fullscreen).
+// layout (it has its own persistent NowPlaying), on the turbo/cockpit
+// layouts (their alert-banner slot shows the track instead — there is no
+// free strip along their bottom edge) and in ACC mode (the media screen
+// already shows the same track fullscreen).
 Rectangle {
     id: toast
     readonly property bool hasL2: sensors.toast_line2 !== ""
@@ -20,14 +22,15 @@ Rectangle {
     width: 12 + 32 + 12 + w1 + w2 + 16
     height: 40
     radius: 10
-    x: sensors.active_layout === 1 ? 352 : 24   // detail: clear of the dial's band
+    x: sensors.layout_name === "detail" ? 352 : 24   // detail: clear of the dial's band
     anchors.bottom: parent.bottom
     anchors.bottomMargin: 4
     color: Qt.rgba(0.016, 0.024, 0.04, 0.94)
     border.width: 1
     border.color: Theme.hairline
-    opacity: sensors.toast_alpha
-             * (sensors.active_layout === 2 || sensors.acc_mode ? 0 : 1)
+    readonly property bool ownSlot: sensors.layout_name === "map"
+        || sensors.layout_name === "turbo" || sensors.layout_name === "cockpit"
+    opacity: sensors.toast_alpha * (ownSlot || sensors.acc_mode ? 0 : 1)
     visible: opacity > 0.01
 
     Rectangle {   // album art (real cover when fetched, placeholder disc else)
