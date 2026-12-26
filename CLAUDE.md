@@ -213,12 +213,15 @@ deploy.
   clone shows the placeholder face until `mascot/mascot.png` is put back.**) All of it is
   resolved ONCE at startup by `mascot_art.py` (`MascotArt`; restart after changing files;
   `MASCOT_DIR` env overrides the folder for harnesses). Two kinds:
-  - **a clip** — `mascot/mascot.png`, **a PNG film strip** (all frames side by side in
-    one picture, square frames, rest pose first; 30 frames of 500 px = 15000×500), else
+  - **a clip** — `mascot/mascot.png`, **a PNG sprite sheet** (all frames in one picture,
+    equal squares in rows, rest pose first; the clip in use is 6×5 frames of 500 px =
+    3000×2500 — a 15000×500 one-row strip is just as valid for the loader, but pictures
+    over 8000 px a side are refused by chat uploads and scaled by many tools, which is
+    how the grid came about), else
     `mascot.webp` / `mascot.gif` (animations), else any other `.gif`: the candidates are
     tried in that order and the first that loads is the clip
     (`mascot_art.find_clips` / `load_clip`, which goes by the file's content: PNG =
-    strip, anything else = animation). **The strip exists because the Pi cannot read
+    sheet, anything else = animation). **The sheet exists because the Pi cannot read
     WebP — see "Formats" below.** Its frames
     are decoded at startup on the GUI thread with `QImageReader`, cut to ≤ `FRAME_PX` 500
     and handed to QML by a `QQuickImageProvider` as `image://mascot/<n>`
@@ -263,11 +266,16 @@ deploy.
   the next candidate. To test "as on the Pi" on x86: `QCoreApplication.setLibraryPaths`
   to a copy of the plugin folder without `imageformats/libqwebp.so`.** With no files a
   placeholder icon-font face is shown; a file that fails to decode is skipped and
-  logged. A strip is one `QImageReader.read()` (0.12 s for the 15000×500 clip on x86 —
-  unmeasured on the Pi, expect 2–3×; pictures over `MAX_STRIP_PX` 40 MP are refused
-  unread), has no timing of its own (rest → boost pose in `STRIP_TRAVEL_S` 0.58 s
-  unless `mascot.json` sets `fps`), and `"frames": N` in `mascot.json` allows
-  non-square frames. A truncated PNG is refused outright (libpng read error).
+  logged. A sheet is one `QImageReader.read()` (0.11 s for the 3000×2500 clip on x86 —
+  unmeasured on the Pi, expect 2–3×; pictures over `MAX_SHEET_PX` 40 MP are refused
+  unread) and has no timing of its own (rest → boost pose in `SHEET_TRAVEL_S` 0.58 s
+  unless `mascot.json` sets `fps`). **The frame size is not stored anywhere:**
+  `sheet_cells` takes the largest square that tiles the picture, gcd(w, h) — right for
+  one row/column and for grids whose columns and rows share no factor (the packer
+  `tools/mascot_clip/sheet.py` only makes such grids); any other grid needs
+  `"frames": N` in `mascot.json` (then: the largest square giving at least N). Empty
+  squares at the end are not counted. A truncated PNG is refused outright (libpng read
+  error).
   See `mascot/README.md` for the art spec (keep the figure inside radius 240 of the
   500 px slot — the ring has radius 270).
 - **With a clip the POSE follows the boost itself** (owner's spec 2026-12-26: "the last
@@ -293,8 +301,8 @@ deploy.
   are machine-made. Pipeline: red-dot retouch at native size → Real-ESRGAN 4× → clean
   backdrop plate from all 35 frames → BiRefNet matte + plate subtraction → RIFE v4.6
   in-betweens rendered over black AND green (two-backdrop keying gives exact alpha) and
-  passed back through the upscaler → packed to 500×500 frames, as a PNG strip
-  (`strip.py`; the first two packs were lossless animated WebP, which the Pi cannot read).
+  passed back through the upscaler → packed to 500×500 frames, as a PNG sprite sheet
+  (`sheet.py`; the first two packs were lossless animated WebP, which the Pi cannot read).
   **Frames 18–23 are not interpolated:** between drawings 9 and 10 the mouth opens, and an
   interpolator can only fade it in (a pink smear — the owner spotted it at once as "the
   blurry frame"). Those six are one REAL drawing each, bent onto the interpolator's pose

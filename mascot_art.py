@@ -5,8 +5,8 @@ owner's own files from mascot/ (see mascot/README.md), resolved ONCE at
 startup -- restart the app after changing them. Two kinds:
 
   stills  one image per mood: neutral.* / happy.* / alert.*
-  clip    one file holding the frames: mascot.png (a film strip: the
-          frames side by side in one PNG), mascot.webp or mascot.gif (an
+  clip    one file holding the frames: mascot.png (a sprite sheet: the
+          frames in rows in one PNG), mascot.webp or mascot.gif (an
           animation), else any other .gif in the folder. Its rest frame is
           shown off boost and the pose then follows the boost through the
           clip, the boost frame being reached at
@@ -22,7 +22,7 @@ NOT WebP: the aarch64 PySide6-Essentials 6.7.3 wheel does carry libqwebp.so,
 but that plugin is linked against the system's libwebp.so.6, and Debian 12
 only has libwebp.so.7 -- it cannot load on the Pi (the wheel's x86_64 and
 macOS builds have libwebp built in, so a WebP that plays on the desk shows
-the placeholder in the car). Hence the PNG strip: full alpha, exact colours,
+the placeholder in the car). Hence the PNG sheet: full alpha, exact colours,
 and a decoder that is there whenever the app runs at all.
 
 A clip is cut into frames here, once, on the GUI thread before the scene
@@ -47,7 +47,7 @@ MASCOT_DIR = os.environ.get("MASCOT_DIR") or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "mascot")
 # still formats, in order of preference when a mood has several files
 STILL_EXTS = (".png", ".svg", ".webp", ".jpg", ".jpeg", ".gif")
-# what a clip can be, in order of preference: the PNG strip (the one format
+# what a clip can be, in order of preference: the PNG sheet (the one format
 # every build of Qt reads, see above), then the animations Qt decodes frame
 # by frame -- WebP before GIF, which only has on/off transparency
 CLIP_EXTS = (".png", ".webp", ".gif")
@@ -61,12 +61,13 @@ MAX_FRAMES = 72       # a longer clip is thinned evenly (memory: <1 MB a frame)
 CUT_BUDGET_S = 2.0    # a clip too heavy to cut in this time is cut short
                       # (the frames cut so far are the clip): the dash must
                       # never wait on artwork at boot
-# A strip is one picture and is decoded in one go, which no budget can
+# A sheet is one picture and is decoded in one go, which no budget can
 # interrupt, so its size is checked first (72 frames of 500 px are 18 MP)
-MAX_STRIP_PX = 40_000_000
-# A strip has no timing of its own: unless mascot.json sets "fps", the slot
+MAX_SHEET_PX = 40_000_000
+MIN_CELL_PX = 16      # smaller "frames" mean the picture is not a sheet
+# A sheet has no timing of its own: unless mascot.json sets "fps", the slot
 # may run from the rest pose to the boost pose in this long
-STRIP_TRAVEL_S = 0.58
+SHEET_TRAVEL_S = 0.58
 # A frame delay of 10 ms or less means "unset" -- GIF tools write 0 or 1
 # hundredths for "as fast as possible" -- and plays at 10 fps, in browsers
 # and in Qt's GIF reader alike. Real durations start above that: 16-17 ms a
@@ -78,8 +79,8 @@ CLIP_DEFAULTS = {
     "rest": 0,            # frame shown off boost
     "boost": -1,          # frame at full boost (negative = from the end)
     "fps": 0.0,           # source frames per second; 0 = the clip's own timing
-    "frames": 0,          # strip only: how many frames it holds; 0 = its
-                          # frames are square (count = long side / short side)
+    "frames": 0,          # sheet only: how many frames it holds; 0 = work
+                          # it out from the picture (see sheet_cells)
     "shape": "auto",      # "circle" medallion, "full" frame, or "auto":
                           # full for a transparent background, else circle
     "focus": (0.5, 0.5),  # centre of the crop, 0..1 across the frame
@@ -161,26 +162,31 @@ def frame_plan(count, rest, boost, limit=MAX_FRAMES):
     return plan
 
 
-def strip_cells(w, h, frames=0):
-    """How a w x h film strip divides into frames: (count, across).
+def sheet_cells(w, h, frames=0):
+    """How a w x h sprite sheet divides into frames: (side, columns, rows).
 
-    The frames lie along the picture's longer side, left to right (across)
-    or top to bottom. They are square unless `frames` says how many there
-    are. Raises ClipError when the picture does not divide evenly.
+    The frames are square and fill the picture in rows, left to right, top
+    to bottom. Their size is not written anywhere, so it is the largest
+    square that tiles the picture: side = gcd(w, h). That is right for one
+    row or one column of frames and for any grid whose columns and rows
+    share no factor (6 x 5). For other grids (8 x 4) mascot.json names the
+    number of frames, and the side is the largest that gives at least that
+    many. Raises ClipError when no such division exists.
     """
-    across = w >= h
-    long_, short = (w, h) if across else (h, w)
+    g = math.gcd(w, h)
+    sides = [g]
     if frames:
-        if long_ % frames:
-            raise ClipError(f"a {w}x{h} strip does not divide into the "
-                            f"{frames} frames {CONFIG_NAME} names")
-        return frames, across
-    if long_ % short:
-        raise ClipError(
-            f"a {w}x{h} strip does not divide into square frames: make its "
-            f'long side a multiple of {short}, or name the count in '
-            f'{CONFIG_NAME} ("frames")')
-    return long_ // short, across
+        sides = sorted((d for d in range(1, g + 1) if g % d == 0),
+                       reverse=True)
+    for side in sides:
+        if side < MIN_CELL_PX:
+            break
+        if (w // side) * (h // side) >= max(1, frames):
+            return side, w // side, h // side
+    raise ClipError(
+        f"a {w}x{h} picture does not divide into " + (
+            f"the {frames} square frames {CONFIG_NAME} names" if frames
+            else "square frames") + ": a sheet is rows of equal squares")
 
 
 def frame_delay(ms):
@@ -334,17 +340,29 @@ def _reads(fmt):
 def load_clip(path, cfg, budget_s=CUT_BUDGET_S):
     """Cut the clip. Returns (frames ordered rest -> boost, fps, round), at
     least two frames; raises ClipError when the file holds no usable clip.
-    What the file IS goes by its content, not its name: a PNG is a film
-    strip (load_strip), anything else an animation (load_animation)."""
+    What the file IS goes by its content, not its name: a PNG is a sprite
+    sheet (load_sheet), anything else an animation (load_animation)."""
     if _head(path).startswith(PNG_MAGIC):
-        return load_strip(path, cfg, budget_s)
+        return load_sheet(path, cfg, budget_s)
     return load_animation(path, cfg, budget_s)
 
 
-def load_strip(path, cfg, budget_s=CUT_BUDGET_S):
-    """load_clip() for a film strip: one PNG with the frames side by side
-    (or stacked), rest pose first. The picture is decoded whole, then each
-    planned frame is cut out of it; the budget covers the cutting."""
+def _blank(img):
+    """True when the picture is fully transparent."""
+    if not img.hasAlphaChannel():
+        return False
+    a = img.convertToFormat(QImage.Format_Alpha8)
+    line, w = a.bytesPerLine(), a.width()
+    data = bytes(a.constBits())
+    return not any(any(data[y * line:y * line + w])
+                   for y in range(a.height()))
+
+
+def load_sheet(path, cfg, budget_s=CUT_BUDGET_S):
+    """load_clip() for a sprite sheet: one PNG holding the frames as equal
+    squares in rows, rest pose first (sheet_cells). The picture is decoded
+    whole, then each planned frame is cut out of it; the budget covers the
+    cutting. Empty squares at the end of the last row are not frames."""
     t0 = time.monotonic()
     reader = QImageReader(path)
     reader.setDecideFormatFromContent(True)
@@ -352,28 +370,34 @@ def load_strip(path, cfg, budget_s=CUT_BUDGET_S):
     w, h = size.width(), size.height()
     if w < 1 or h < 1:
         raise ClipError("not a picture Qt can decode")
-    count, across = strip_cells(w, h, cfg["frames"])
-    plan = frame_plan(count, cfg["rest"], cfg["boost"])
-    if len(plan) < 2:
+    side, cols, rows = sheet_cells(w, h, cfg["frames"])
+    if cols * rows < 2:
         raise ClipError(
             "a single frame is not a clip (a still picture is named "
-            "neutral.* / happy.*; a strip holds its frames side by side)"
-            if count < 2 else
-            f"{CONFIG_NAME} makes rest and boost the same frame")
-    if w * h > MAX_STRIP_PX:
+            "neutral.* / happy.*; a sheet holds its frames as equal squares "
+            f'in rows -- one whose columns and rows share a factor needs '
+            f'"frames" in {CONFIG_NAME})')
+    if w * h > MAX_SHEET_PX:
         raise ClipError(
-            f"a {w}x{h} strip is too big to read at boot (over "
-            f"{MAX_STRIP_PX // 1_000_000} megapixels): {FRAME_PX} px a "
+            f"a {w}x{h} sheet is too big to read at boot (over "
+            f"{MAX_SHEET_PX // 1_000_000} megapixels): {FRAME_PX} px a "
             "frame is all the slot shows")
     sheet = reader.read()
     if sheet.isNull():
         raise ClipError(f"not a picture Qt can decode ({reader.errorString()})")
-    cw, ch = (w // count, h) if across else (w, h // count)
 
     def cell(n):
-        return sheet.copy(QRect(n * cw, 0, cw, ch) if across
-                          else QRect(0, n * ch, cw, ch))
+        return sheet.copy(QRect(n % cols * side, n // cols * side, side, side))
 
+    count = cfg["frames"] or cols * rows
+    if not cfg["frames"]:
+        while count > 1 and _blank(cell(count - 1)):
+            count -= 1
+    plan = frame_plan(count, cfg["rest"], cfg["boost"])
+    if len(plan) < 2:
+        raise ClipError(
+            "it holds a single frame, and that is not a clip" if count < 2
+            else f"{CONFIG_NAME} makes rest and boost the same frame")
     round_ = cfg["shape"] == "circle" or (
         cfg["shape"] == "auto" and not _see_through(cell(0)))
     frames = []
@@ -393,7 +417,7 @@ def load_strip(path, cfg, budget_s=CUT_BUDGET_S):
     if cfg["fps"] > 0:
         fps = clip_fps([], kept, cfg["fps"])
     else:
-        fps = (len(kept) - 1) / STRIP_TRAVEL_S
+        fps = (len(kept) - 1) / SHEET_TRAVEL_S
     return frames, fps, round_
 
 
@@ -441,7 +465,7 @@ def load_animation(path, cfg, budget_s=CUT_BUDGET_S):
             raise ClipError(
                 "this build of Qt cannot read WebP (on the Pi its plugin "
                 "needs libwebp.so.6, which Debian 12 does not have): pack "
-                "the clip as a PNG strip, mascot.png -- see mascot/README.md")
+                "the clip as a PNG sheet, mascot.png -- see mascot/README.md")
         raise ClipError("not an animation Qt can decode")
     if len(plan) < 2:
         raise ClipError(

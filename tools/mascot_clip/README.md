@@ -1,7 +1,7 @@
 # How the mascot clip was made (2026-12-26)
 
 The scripts in this folder turned the owner's 245×300, 35-frame GIF into the
-30-frame transparent clip (`mascot/mascot.png`, a film strip) that the mascot
+30-frame transparent clip (`mascot/mascot.png`, a sprite sheet) that the mascot
 layout scrubs with the boost. They are the record of a one-off job — frame numbers, the dot's
 position and a few clean-up boxes are hard-coded for that clip — but the
 method is general, and the next clip will want most of it. **No artwork is
@@ -33,7 +33,7 @@ with 16 GB of RAM; no GPU (everything ran on 4 CPU cores):
 | 5 | `cut.py up4c plate cut` | cuts the figure out: BiRefNet matte made binary, pockets of backdrop removed by subtracting the plate, edge pulled one pixel into the ink line and re-softened, rim colours re-estimated |
 | 6 | `tween.py cut tw seq` | the in-betweens (see below): 6 distinct poses + 24 in-betweens = 30 frames. 18 are the interpolator's; the 6 where the mouth opens are real drawings bent into place (`onesided.py`, which `tween.py` calls) |
 | 7 | `pack.py seq out --delay 20` | fits the smallest circle enclosing every frame's silhouette to radius 240 in a 500×500 canvas and writes the frames `out/f00.png`… and `out/mascot.webp` (lossless, every frame a keyframe) |
-| 8 | `strip.py out out/mascot.png` | the frames side by side in one PNG: **the file the dash loads** |
+| 8 | `sheet.py out out/mascot.png` | the frames in rows in one PNG (6 × 5 here): **the file the dash loads** |
 
 Then `out/mascot.png` → `mascot/mascot.png`, and restart the app. (The WebP of
 step 7 plays on a desktop and in a browser, handy for looking at the clip —
@@ -96,10 +96,14 @@ was noticed.)
   channels is the transparency. Keying a single green render instead leaves
   a teal patch wherever the interpolator fades a part out, because green
   mixed into blue cannot be told from a blue-green colour.
-- **PNG strip:** decodes bit-identical to the WebP in the app (all 30 frames,
-  through `mascot_art` itself), 4.4 MB against 3.3 MB, 0.14 s to load against
-  0.09 s on x86. With no timing of its own the app gives it 0.58 s from rest
-  to the boost pose, i.e. the same 50 frames a second.
+- **PNG sprite sheet:** decodes bit-identical to the WebP in the app (all 30
+  frames, through `mascot_art` itself), 4.5 MB against 3.3 MB, 0.14 s to load
+  against 0.09 s on x86. With no timing of its own the app gives it 0.58 s
+  from rest to the boost pose, i.e. the same 50 frames a second. A single
+  15000×500 row loads just the same, but a picture that long is refused by
+  chat uploads and scaled down by many tools — `sheet.py` keeps every side
+  under 8000 px and picks columns × rows with no common factor, which is
+  what lets the app work the frame size out with no side file.
 - **Animated WebP:** Pillow with `lossless=True, minimize_size=False,
   allow_mixed=False, kmin=1, kmax=1` (every frame a full keyframe) decodes
   bit-exact in Qt 6.7.3's `QImageReader`. `--delay 20` packs it at 50 fps,

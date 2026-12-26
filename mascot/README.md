@@ -14,8 +14,8 @@ do it — an animated clip, or one still per mood.
 
 | File | What it is |
 | --- | --- |
-| `mascot.png` | the clip as a **film strip**: one PNG with the frames side by side, first frame = rest pose, last frame = full boost |
-| `mascot.gif` | instead of the strip: an animated GIF (256 colours, hard-edged transparency) |
+| `mascot.png` | the clip as a **sprite sheet**: one PNG holding the frames in rows, first frame = rest pose, last frame = full boost |
+| `mascot.gif` | instead of the sheet: an animated GIF (256 colours, hard-edged transparency) |
 | `mascot.json` | optional tuning, see below |
 | `alert.png` | optional still shown instead while a critical tell-tale blinks |
 
@@ -42,13 +42,18 @@ At boot the layout runs the same self-test as the other gauges: the RPM bar,
 the shift LEDs and the boost ring sweep to full scale and back, and the clip
 runs once to its last frame and back with them.
 
-- **Format: a PNG film strip.** All the frames in one PNG, left to right
-  (or top to bottom), each frame square — 30 frames of 500 px are one
-  15000×500 picture. Transparent background, exact colours, and it is the
-  one format the dash can always read. `tools/mascot_clip/strip.py` packs
-  numbered frames into one; ImageMagick does too
-  (`magick f*.png +append mascot.png`). For frames that are not square, say
-  how many there are: `"frames": 30` in `mascot.json`.
+- **Format: a PNG sprite sheet.** All the frames in one PNG, as equal
+  squares in rows — left to right, top to bottom, rest pose first. 30 frames
+  of 500 px in 6 columns and 5 rows are one 3000×2500 picture. Transparent
+  background, exact colours, and it is the one format the dash can always
+  read. `tools/mascot_clip/sheet.py` packs numbered frames into one;
+  ImageMagick does too (`magick montage f*.png -tile 6x5 -geometry +0+0
+  -background none mascot.png`). The dash works the frame size out by itself
+  (the largest square that tiles the picture) and does not count empty
+  squares at the end. That works for a single row or column and for any grid
+  whose numbers of columns and rows share no factor (6×5, 9×4, 7×3); for
+  other grids (8×4, 6×6) say how many frames there are: `"frames": 32` in
+  `mascot.json`.
 - **An animated GIF** works too (256 colours and on/off transparency, so a
   cut-out character gets a hard edge). **Animated WebP does not work on the
   car**, although it plays on a desktop: the Pi's Qt cannot load its WebP
@@ -65,7 +70,7 @@ runs once to its last frame and back with them.
   still `neutral.*`). Every frame should be a distinct pose: a repeated
   frame is a dead zone on the boost scale.
 - **Timing:** how fast the slot may run through the frames when the boost
-  jumps. A strip has no timing of its own: rest pose → boost pose takes
+  jumps. A sheet has no timing of its own: rest pose → boost pose takes
   0.58 s, unless `mascot.json` sets `fps`. In a GIF the frame delays are the
   speed limit (20 ms a frame = 50 frames a second; a delay of 10 ms or less
   counts as "not set" and plays at 10 a second, as it does in a browser).
@@ -85,7 +90,7 @@ back to its default):
 | `rest` | `0` | frame shown off boost |
 | `boost` | `-1` | frame at full boost (negative counts from the end) |
 | `fps` | `0` | source frames per second for the speed limit; 0 = the clip's own timing |
-| `frames` | `0` | strip only: how many frames it holds; 0 = the frames are square |
+| `frames` | `0` | sheet only: how many frames it holds; 0 = worked out from the picture |
 | `shape` | `"auto"` | `"circle"` medallion, `"full"` frame, or `"auto"` (full if transparent) |
 | `focus` | `[0.5, 0.5]` | centre of the crop, 0..1 across the frame |
 | `zoom` | `1.0` | above 1 crops tighter around the focus |
