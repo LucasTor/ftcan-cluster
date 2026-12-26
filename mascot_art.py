@@ -42,13 +42,20 @@ every step is bounded and none of it can raise out of MascotArt():
     under a clip's name is refused unread);
   - a file with a single frame is refused before anything is decoded, and
     so are frames over MAX_FRAME_PX / a sheet over MAX_SHEET_PX;
-  - reading, scanning and cutting share CUT_BUDGET_S. A sheet's picture, or
-    an animation's first frame, is decoded whatever it costs (the caps above
-    bound that); when the time is up the frames cut so far are the clip;
+  - reading, scanning and cutting share CUT_BUDGET_S -- ONE budget for all
+    the candidates together: each gets what the ones before it left, and
+    none is started once it is gone. When the time is up the frames cut so
+    far are the clip. The clock is looked at between frames, so what one
+    frame can cost has to be bounded some other way: a sheet's one picture
+    and a WebP frame by the pixel caps above (their decoders do a fixed
+    amount of work per pixel), a GIF frame by the clock itself (_Timed --
+    its decoder works through whatever the data expands to, canvas or not,
+    so no cap on the file or the canvas bounds it);
   - mascot.json over MAX_CONFIG_BYTES is not read, and nothing in it can
     cost the clip: an unusable value keeps its default, and says so;
-  - no more than MAX_CANDIDATES files are tried as the clip, and none is
-    started once CUT_BUDGET_S has gone on the ones before it.
+  - every candidate that is passed over is looked at, but only the first
+    MAX_REFUSAL_LINES get a journal line each (a folder full of stray .gif
+    files must not flood the journal).
 
 The journal ends with one line saying what the slot will show: the clip
 (with an id that tells two versions of a file apart), the stills, or the
@@ -96,16 +103,16 @@ CUT_BUDGET_S = 2.0    # a clip too heavy to cut in this time is cut short
 # about a second at this size
 MAX_FILE_BYTES = 64_000_000
 MAX_CONFIG_BYTES = 64_000       # mascot.json is a few lines
-# The candidates are tried in turn, and each one costs a read and a journal
-# line: after this many refusals, or once CUT_BUDGET_S has gone on them, the
-# rest of the folder is left alone (a folder full of stray .gif files must
-# not be read end to end at boot)
-MAX_CANDIDATES = 8
+# The candidates are tried in turn until one loads or CUT_BUDGET_S is used
+# up (a folder full of stray .gif files must not be read end to end at
+# boot). Each refusal is a journal line, but only this many of them: the
+# rest are counted in one line
+MAX_REFUSAL_LINES = 8
 # A sheet is one picture and is decoded in one go, which no budget can
 # interrupt, so its size is checked first (72 frames of 500 px are 18 MP)
 MAX_SHEET_PX = 40_000_000
-# The first frame of an animation is decoded and cut outside the budget as
-# well, so its size is checked first too. 64 MP is an 8000x8000 canvas: the
+# The first frame of an animation is decoded and cut whatever the clock
+# says, so its size is checked first too. 64 MP is an 8000x8000 canvas: the
 # largest clip the reviews still counted as legal (a GIF with small frames
 # on such a canvas), a little under what Qt itself allows a picture (256 MB
 # = 67 MP). It is a bound, not a comfortable one: a FULL frame of that size
@@ -400,8 +407,15 @@ def gif_frames(data, deadline=None):
     half-drawn frame up as the boost pose. This walks the block structure
     instead (header, screen descriptor, colour tables, extension blocks,
     image descriptors with their data sub-blocks, trailer) and counts a
-    picture only once its last sub-block is there. Bytes after the trailer
-    are nobody's business: a file padded with zeros or junk is whole.
+    picture only once its last sub-block is there AND the next block, or
+    the trailer, starts behind it. That second half is for the copy whose
+    lost end reads as zeros (an interrupted copy, a hole in the file): the
+    cut picture's chain of sub-blocks runs into the zeros and "ends" at the
+    first of them, and only what follows gives it away. So a file without
+    its trailer never keeps its last picture, and neither does a picture
+    with a stray byte behind it -- which may well be whole (Qt would show
+    it, and stop there): the two cannot be told apart. Bytes after the
+    trailer are nobody's business: a file padded with zeros or junk is whole.
     `deadline` (time.monotonic()) bounds the walk: a file made of one-byte
     sub-blocks would otherwise take seconds.
     """
@@ -409,17 +423,20 @@ def gif_frames(data, deadline=None):
         return 0, GIF_CUT if bytes(data[:6]) in GIF_MAGICS else GIF_JUNK
     pos = 13 + _palette(data[10])
     frames = blocks = 0
+    held = 0            # a picture whose end is there, not yet what follows
     try:
         while True:
             kind = data[pos]
             if kind == 0x3B:                    # trailer
-                return frames, GIF_TRAILER
+                return frames + held, GIF_TRAILER
+            if kind != 0x2C and kind != 0x21:
+                return frames, GIF_JUNK
+            frames += held                      # a block starts behind it
+            held = 0
             if kind == 0x2C:                    # image descriptor, its
                 pos += 10 + _palette(data[pos + 9]) + 1     # table, code size
-            elif kind == 0x21:                  # extension: label, sub-blocks
+            else:                               # extension: label, sub-blocks
                 pos += 2
-            else:
-                return frames, GIF_JUNK
             while True:                         # sub-blocks up to the empty one
                 for _ in _STRIDE:
                     size = data[pos]
@@ -432,7 +449,7 @@ def gif_frames(data, deadline=None):
                     continue
                 break
             pos += 1
-            frames += kind == 0x2C
+            held = int(kind == 0x2C)
             blocks += 1
             if deadline is not None and not blocks & 0xFFF \
                     and time.monotonic() > deadline:
@@ -690,12 +707,48 @@ SAME_FRAME = f"{CONFIG_NAME} makes rest and boost the same frame"
 BROKEN = "not an animation Qt can decode (a damaged or incomplete file?)"
 
 
-def _reader(data, kind):
+class _Timed(QBuffer):
+    """A GIF's bytes for Qt's reader, which read as ended once `deadline`
+    (time.monotonic()) has passed: the one way to stop that decoder INSIDE a
+    frame. It works through every pixel a frame's data expands to, on the
+    canvas or off it, so a 3 MB file can keep it busy for half a minute and
+    a 64 MB one for ten (not a damaged file: one built for it). It fetches
+    its data 4 kB at a time, and every fetch comes through readData().
+    `late` says the reader was stopped here, not by the end of the file --
+    what it hands out after that is not a frame."""
+
+    def __init__(self, data, deadline):
+        super().__init__()
+        self._bytes = data
+        self.setData(data)
+        self.deadline = deadline
+        self.late = False
+
+    def readData(self, maxlen):
+        # (QBuffer's own readData() is no help here: PySide hands its
+        # result back as text)
+        if self.late or time.monotonic() > self.deadline:
+            self.late = True
+            return b""
+        at = self.pos()
+        return self._bytes[at:at + maxlen]
+
+
+def _late(device):
+    """True when a _Timed device stopped its reader at the deadline."""
+    return getattr(device, "late", False)
+
+
+def _reader(data, kind, deadline=None):
     """(QImageReader over the file's bytes, the device it reads -- keep both).
     The format is the one the content showed, so Qt neither guesses by the
-    file's name nor tries its other decoders on it."""
-    device = QBuffer()
-    device.setData(data)
+    file's name nor tries its other decoders on it. With a `deadline` a GIF
+    is read through _Timed."""
+    if kind == "gif" and deadline is not None:
+        device = _Timed(bytes(data), deadline)
+    else:
+        device = QBuffer()
+        device.setData(data)
     device.open(QIODevice.ReadOnly)
     return QImageReader(device, kind.encode()), device
 
@@ -729,6 +782,12 @@ def _blank(img):
 def _too_heavy(got):
     return ClipError(f"too heavy to cut at boot ({got}, not as far as a rest "
                      "pose and one more): shrink or trim it")
+
+
+def _secs(s):
+    """"2 s", "0.93 s": the budget in a journal line. A candidate behind
+    others only has what they left of CUT_BUDGET_S."""
+    return f"{s:.2g} s"
 
 
 def load_sheet(path, cfg, budget_s=CUT_BUDGET_S, data=None, t0=None):
@@ -771,8 +830,8 @@ def load_sheet(path, cfg, budget_s=CUT_BUDGET_S, data=None, t0=None):
             # (a real sheet has a few of them; a big transparent picture
             # in tiny squares has a hundred thousand)
             if not count & 0xFF and time.monotonic() - t0 > budget_s:
-                raise _too_heavy(f"{budget_s:g} s went on the empty squares "
-                                 "at its end")
+                raise _too_heavy(f"{_secs(budget_s)} went on the empty "
+                                 "squares at its end")
     plan = frame_plan(count, cfg["rest"], cfg["boost"])
     if len(plan) < 2:
         raise ClipError(
@@ -786,7 +845,8 @@ def load_sheet(path, cfg, budget_s=CUT_BUDGET_S, data=None, t0=None):
             break
         frames.append(cut_frame(cell(n), cfg, round_))
     if len(frames) < len(plan):
-        got = f"{budget_s:g} s got through {len(frames)} of {len(plan)} frames"
+        got = (f"{_secs(budget_s)} got through {len(frames)} of {len(plan)} "
+               "frames")
         if len(frames) < 2:
             raise _too_heavy(got)
         _say(f"[mascot] {name} is too heavy to cut at boot "
@@ -814,7 +874,8 @@ def load_animation(path, cfg, budget_s=CUT_BUDGET_S, data=None, t0=None):
 
     - the time budget runs out (a clip too heavy for boot): the frames cut
       so far are the clip -- it then ends short of its boost pose -- as long
-      as the rest pose is among them;
+      as the rest pose is among them. Between frames that is a look at the
+      clock; inside a GIF frame the reader's data stops coming (_Timed);
     - Qt cannot decode a frame the file's structure promised (damaged data
       inside a frame): the plan is made again on the frames that did decode.
       What was cut stays cut. Only when the new plan asks for a frame that
@@ -845,8 +906,8 @@ def load_animation(path, cfg, budget_s=CUT_BUDGET_S, data=None, t0=None):
             GIF_JUNK: ("is damaged", f"the {count} frames before the damage",
                        "comes before the damage"),
             GIF_SLOW: ("is too heavy to scan at boot",
-                       f"the {count} frames found in {budget_s / 2:g} s",
-                       f"was found in {budget_s / 2:g} s"),
+                       f"the {count} frames found in {_secs(budget_s / 2)}",
+                       f"was found in {_secs(budget_s / 2)}"),
         }.get(end, ("", "", ""))
         if how and count < 2:
             raise ClipError(
@@ -858,8 +919,14 @@ def load_animation(path, cfg, budget_s=CUT_BUDGET_S, data=None, t0=None):
         if how:
             notes.append(f"[mascot] {name} {how}: using {using}")
             short = f" (of {using}: the file {how})"
-    reader, device = _reader(data, kind)
+    reader, device = _reader(data, kind, t0 + budget_s)
+
+    def out_of_time(done, of):
+        return _too_heavy(f"{_secs(budget_s)} got through {done} of {of} "
+                          "frames")
     if not reader.canRead():
+        if _late(device):
+            raise out_of_time(0, count)
         if kind == "webp" and not _reads(b"webp"):
             raise ClipError(
                 f"{NO_WEBP}: pack the clip as a PNG sheet, mascot.png -- see "
@@ -875,6 +942,8 @@ def load_animation(path, cfg, budget_s=CUT_BUDGET_S, data=None, t0=None):
         raise ClipError(BROKEN)
     size = reader.size()
     w, h = size.width(), size.height()
+    if _late(device):
+        raise out_of_time(0, count)
     if w < 1 or h < 1:
         raise ClipError(BROKEN)
     if w * h > MAX_FRAME_PX:            # Qt's own word on it
@@ -894,6 +963,9 @@ def load_animation(path, cfg, budget_s=CUT_BUDGET_S, data=None, t0=None):
                 late = True
                 break
             img = reader.read()
+            if _late(device):               # stopped inside this frame:
+                late = True                 # whatever came out is no frame
+                break
             if img.isNull():
                 break
             got += 1
@@ -910,9 +982,9 @@ def load_animation(path, cfg, budget_s=CUT_BUDGET_S, data=None, t0=None):
         plan = frame_plan(count, cfg["rest"], cfg["boost"])
         if len(plan) < 2 or all(n in cut for n in plan):
             break                           # nothing (more) to read for it
-        reader, device = _reader(data, kind)
+        reader, device = _reader(data, kind, t0 + budget_s)
     if not delays:
-        raise ClipError(BROKEN)
+        raise out_of_time(0, need) if late else ClipError(BROKEN)
     if count < promised:
         if count < 2:
             raise ClipError(f"only {count} of its {promised} frames decodes, "
@@ -926,7 +998,7 @@ def load_animation(path, cfg, budget_s=CUT_BUDGET_S, data=None, t0=None):
     if len(kept) < len(plan):
         if not late:                        # the second reading fell short
             raise ClipError(f"only {count} of its frames decode")
-        got = f"{budget_s:g} s got through {got} of {need} frames"
+        got = f"{_secs(budget_s)} got through {got} of {need} frames"
         if len(kept) < 2:
             raise _too_heavy(got)
         notes.append(
@@ -986,24 +1058,38 @@ class MascotArt:
         paths = find_clips(folder)
         cfg = read_config(folder) if paths else None
         start = time.monotonic()
+        refused = 0
+
+        def the_rest():
+            # the refusals that got no line of their own, in one
+            more = refused - MAX_REFUSAL_LINES
+            if more > 0:
+                _say(f"[mascot] not using {more} more "
+                     f"file{'s' if more > 1 else ''} either (looked at, and "
+                     f"no clip; only the first {MAX_REFUSAL_LINES} get a "
+                     "line each)")
         for tried, path in enumerate(paths):    # the first that loads is it
             name = os.path.basename(path)
             t0 = time.monotonic()
-            if tried >= MAX_CANDIDATES or t0 - start > CUT_BUDGET_S:
+            left_s = CUT_BUDGET_S - (t0 - start)    # one budget for them all
+            if left_s <= 0:
+                the_rest()
                 left = len(paths) - tried
                 _say(f"[mascot] not looking at {left} more "
                      f"file{'s' if left > 1 else ''} that might be a clip ("
                      + (f"{name}, ...; " if left > 1 else f"{name}; ")
-                     + (f"{tried} were tried" if tried >= MAX_CANDIDATES else
-                        f"{CUT_BUDGET_S:g} s went on the {tried} before")
-                     + "): name the clip mascot.png or mascot.gif")
+                     + f"{CUT_BUDGET_S:g} s went on the {tried} before): "
+                     "name the clip mascot.png or mascot.gif")
                 break
             try:
                 data = read_file(path)
-                frames, fps, round_ = load_clip(path, cfg, data=data, t0=t0)
+                frames, fps, round_ = load_clip(path, cfg, left_s, data, t0)
             except ClipError as e:
-                _say(f"[mascot] not using {name}: {e}")
+                refused += 1
+                if refused <= MAX_REFUSAL_LINES:
+                    _say(f"[mascot] not using {name}: {e}")
                 continue
+            the_rest()
             self.frames, self.fps, self.round = frames, fps, round_
             f = frames[0]
             # the id tells two versions of a clip apart: same numbers in
@@ -1013,6 +1099,8 @@ class MascotArt:
                  f"{'medallion' if round_ else 'full frame'}, cut in "
                  f"{time.monotonic() - t0:.2f}s, id {zlib.crc32(data):08x}")
             return
+        else:
+            the_rest()
         _say(self._without_clip(folder))
 
     def _without_clip(self, folder):
