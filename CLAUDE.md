@@ -173,24 +173,63 @@ deploy.
   `[map] redraw avg X.Xms over 600 frames` every ~20 s — check it after deploying map changes;
   glow layers are the first knob if the Pi can't hold 30 fps.
 
-## The mascot layout (fourth layout, `mascot` — written 2026-12-25, NOT yet deployed)
+## The mascot layout (fourth layout, `mascot` — written 2026-12-25/26, NOT yet deployed)
 
-- **What it is:** a character slot dead centre whose expression follows the turbo —
-  neutral off boost, happy on boost — inside a boost "charge ring", with two digital
-  wings: left = RPM number, gear box (doubles as the shift lamp), 20 shift LEDs over a
-  segmented RPM bar with the redline, big SPEED; right = big BOOST + LAMBDA and a 3×3
-  vitals grid (oil press / engine temp / EGT max · fuel press / oil temp / intake temp ·
-  battery / fuel level / ethanol). Owner picked this composition from rendered candidates.
-- **The character artwork is the OWNER'S OWN image files, not drawn in code** (the session
-  that built this would not draw the character the owner wanted, so the slot takes files):
-  `mascot/neutral.*`, `mascot/happy.*`, optional `mascot/alert.*` (png/svg/jpg — no WebP,
-  that plugin is in PySide6-Addons). `cluster_qml.mascot_art()` resolves them ONCE at
-  startup into the constant `sensors.mascot_art` map (restart after changing files;
-  `MASCOT_DIR` env overrides the folder for harnesses). With no files `qml/Mascot.qml`
-  shows a placeholder icon-font face; a file that fails to decode also falls back to it
-  (and logs "QML Image: Error decoding" to the journal). See `mascot/README.md` for the
-  art spec (square, transparent PNG, keep the figure inside the circle — the ring has
-  radius 270 around a 500 px slot, so square corners cover it).
+- **What it is:** a character slot dead centre that reacts to the turbo, inside a boost
+  "charge ring", with two digital wings: left = RPM number, gear box (doubles as the shift
+  lamp), 20 shift LEDs over a segmented RPM bar with the redline, big SPEED; right = big
+  BOOST + LAMBDA and a 3×3 vitals grid (oil press / engine temp / EGT max · fuel press /
+  oil temp / intake temp · battery / fuel level / ethanol). Owner picked this composition
+  from rendered candidates.
+- **The character artwork is the OWNER'S OWN files — not drawn in code and NOT in git.**
+  (The session that built this would not draw the character the owner wanted, so the slot
+  takes files. The repo is public, so `.gitignore` excludes `mascot/*` except its README
+  and `mascot.json`; `deploy.sh` rsyncs the working folder, so ignored files still reach
+  the Pi. **Consequence: the artwork exists only in the owner's working copy — a fresh
+  clone shows the placeholder face until `mascot/mascot.webp` is put back.**) All of it is
+  resolved ONCE at startup by `mascot_art.py` (`MascotArt`; restart after changing files;
+  `MASCOT_DIR` env overrides the folder for harnesses). Two kinds:
+  - **a clip** — `mascot/mascot.webp` (or `mascot.gif`, else any other `.gif`). Its frames
+    are decoded at startup on the GUI thread with `QImageReader`, cut to ≤ `FRAME_PX` 500
+    and handed to QML by a `QQuickImageProvider` as `image://mascot/<n>`
+    (`sensors.mascot_clip` = `{count, fps, round}`); `qml/Mascot.qml` keeps one `Image`
+    per frame and flips which one is visible, so playback decodes and uploads nothing.
+    Optional `mascot/mascot.json`: `rest`/`boost` (use part of a longer clip), `fps`,
+    `shape`, `focus`, `zoom`. A clip with no transparency becomes a round medallion.
+    The journal says what was loaded:
+    `[mascot] mascot.webp: 30 frames 500x500, 50.0 fps, full frame, cut in 0.11s`.
+  - **stills** — `neutral.*`, `happy.*`, optional `alert.*` → the constant
+    `sensors.mascot_art` map, cross-faded by mood. A clip replaces neutral/happy.
+  **Formats: the Pi's aarch64 PySide6-Essentials 6.7.3 wheel ships the GIF and WebP image
+  plugins** (`libqgif.so`, `libqwebp.so` — checked in the wheel's own file list, next to
+  the JPEG and SVG ones; an earlier version of this note claimed WebP needed Addons, which
+  was wrong). With no files a placeholder icon-font face is shown; a file that fails to
+  decode is skipped and logged.
+  See `mascot/README.md` for the art spec (keep the figure inside radius 240 of the
+  500 px slot — the ring has radius 270).
+- **With a clip the POSE follows the boost itself** (owner's spec 2026-12-26: "the last
+  frame at 0.75 bar"). `decisions.MascotPose` → bridge int prop `sensors.mascot_frame`:
+  frame 0 up to `MASCOT_POSE_START_BAR` (= `MASCOT_HAPPY_OFF_BAR`, 0.08 — keeps the bench
+  demo's 0.06 bar cruise at rest), frame k of n comes up at the k-th of n−1 equal steps
+  from there to `MASCOT_POSE_FULL_BAR` 0.75 (so the last frame comes up exactly at
+  0.75 bar). One frame of a 30-frame clip is only 0.023 bar wide — MAP ripple territory —
+  so the boost is low-passed (`MASCOT_POSE_SMOOTH_S` 0.1 s) and a frame is held until the
+  boost is `MASCOT_POSE_SLACK_BAR` 0.03 below where it came up (tested: ±0.02 bar of noise
+  never makes it step back and forth; a 1.5 bar/s spool has the last frame up 0.07 s
+  after crossing 0.75). Alert or CAN dropout → frame 0 at once. QML walks its `pos` to
+  the wanted frame at no more than the clip's own frame rate (`clip.fps`, from the file's
+  frame delays: the current clip is packed at 20 ms/frame = 50 fps, rest → full in 0.58 s;
+  the source GIF took 0.49 s), so a launch plays as motion instead of teleporting, and it
+  snaps while the layout is hidden.
+- **The clip in use (2026-12-26)** was made from a 245×300, 35-frame GIF the owner
+  supplied (frames 5–12: the character sitting, then looking back and opening its mouth).
+  Those eight frames hold only **six distinct drawings**; the other 24 of the 30 frames
+  are machine-made in-betweens. Pipeline: red-dot retouch at native size → Real-ESRGAN
+  4× → clean backdrop plate from all 35 frames → BiRefNet matte + plate subtraction →
+  RIFE v4.6 in-betweens rendered over black AND green (two-backdrop keying gives exact
+  alpha) and passed back through the upscaler → packed to a 500×500 lossless animated
+  WebP. Scripts and the hard-won details are in **`tools/mascot_clip/`** (its README);
+  they are a record of that one job, not part of the app.
 - **Mood logic is in `decisions.py`** (`MascotMood`, pure like `BulbCheck`):
   happy above `MASCOT_HAPPY_ON_BAR` 0.15, back to neutral below `MASCOT_HAPPY_OFF_BAR`
   0.08 (the gap keeps the bench demo's 0.06 bar cruise neutral), `MASCOT_MIN_DWELL_S`
@@ -201,12 +240,14 @@ deploy.
   `EGT_HOT_C` = 750 °C question (pre-turbine probes run 800–950 °C) would also put the
   face in alert on every pull — settle that threshold first if the EGT pill blinks under
   boost. The demo never alerts (its row is dark); a CAN dropout rests the face at neutral.
-  Without `alert.*` art the neutral image is shown and the slot's red pulse ring is the
-  signal.
+  Without `alert.*` art the neutral image (or the clip's rest pose) is shown and the
+  slot's red pulse ring is the signal. With a clip installed the mood only matters for
+  that alert state — neutral/happy are the pose's job.
 - **Files:** `qml/MascotLayout.qml` (grid + the `Primary` readout component),
   `qml/Mascot.qml` (the slot), `qml/MascotRing.qml` (boost ring, 4 `Shape`s — same cost
   class as the street gauges' arcs), `qml/MascotTach.qml` (LEDs + RPM bar),
-  `qml/MascotVital.qml` (grid cell). Every readout goes through one gate,
+  `qml/MascotVital.qml` (grid cell), `mascot_art.py` (artwork loader + frame provider),
+  `decisions.py` (`MascotMood`, `MascotPose`). Every readout goes through one gate,
   `showing: sensors.live && !sensors.can_stale` ("—", bars empty, LEDs dark). Oil-pressure
   and fuel-level digits take their red from the tell-tale's own verdict
   (`sensors.pill_active`), the rest from `sensors.thr` — no thresholds in QML except the
@@ -217,12 +258,21 @@ deploy.
   `% 3`. Verified by cycling 0→1→2→3→0→1 through `bridge.next_layout()`: every switch,
   including the 3→0 wrap, slides up and settles on the right slot. `MediaToast` keeps its
   default bottom-left strip on this layout (nothing in it reaches below y = 662).
-- **Verified headlessly only** (the Linux recipe above, 15 fed states + the bench demo +
-  boot intro, zero QML warnings): repaints with constant data are 0/s, ~7.5/s while the
-  shift strobe runs, and the hidden layout adds nothing to the other layouts' frame
-  counts. Pending: eyes on the real panel, the Pi's frame budget during a pull (the ring
-  re-tessellates per boost change — check `./logs.sh` for anything unusual), and the
-  owner's artwork.
+- **Verified headlessly only** (the Linux recipe above; 15 fed states, boost sweeps, the
+  bench demo, boot intro and a full layout cycle, with the real 30-frame clip, with
+  stills and with no artwork: zero QML warnings). Repaints with constant data are 0/s —
+  at rest, at part boost and at full boost alike, since a held pose is a still image —
+  ~32/s while an alert blinks, ~7.5/s while the shift strobe runs, and the hidden layout
+  adds nothing to the other layouts' frame counts. The clip decodes bit-exact in Qt
+  6.7.3 and is cut in ~0.1 s on x86 (the loader gives up on a clip after `CUT_BUDGET_S`
+  2 s and any failure falls back to no artwork — it can never stop the dash from
+  booting). Pending: eyes on the real panel, the Pi's frame budget during a pull (the
+  ring re-tessellates per boost change and the pose steps up to 50 times a second —
+  check `./logs.sh` for anything unusual), 30 × 1 MB of frame textures on the Pi's GPU
+  (should be nothing on a Pi 5, unmeasured), and whether the real MAP signal's ripple
+  ever makes the pose tremble (then raise `MASCOT_POSE_SLACK_BAR` / `_SMOOTH_S`).
+  Scratchpad-only checks used: `t_pose.py` (pose logic: ramps, held pressures, launch,
+  ripple, demo trace), `t_mascot_art.py` (loader + exact decode), `capture.py --sweep`.
 
 ## The display panel (verified on the Pi 2026-07-29)
 

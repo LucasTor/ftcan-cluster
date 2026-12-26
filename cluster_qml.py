@@ -35,8 +35,9 @@ from decisions import (EXIT_GAME, LAYOUT_NAMES, NO_CAN_DEMO_DELAY,
                        RENDER_START_DELAY,
                        INTRO_PAUSE_MS, INTRO_SWEEP_MS, INTRO_GAUGE_HOLD_MS,
                        INTRO_DIAL_HOLD_MS, INTRO_RETURN_MS, MEDIA_ART_ICON,
-                       PILLS, BulbCheck, MascotMood, MediaToast, PeakTracker,
-                       MASCOT_MOODS, THRESHOLDS, acc_active, can_stale,
+                       PILLS, BulbCheck, MascotMood, MascotPose, MediaToast,
+                       PeakTracker,
+                       THRESHOLDS, acc_active, can_stale,
                        clock_text, compute_pills, demo_allowed,
                        gamepad_present, gps_banner, lambda_state, mascot_alert,
                        startup_index, wifi_connected)
@@ -45,6 +46,7 @@ from model import SensorState
 from demo import DemoFeed
 from gesture import FlashHold
 from map_item import MapItem
+from mascot_art import MascotArt, PROVIDER_ID as MASCOT_PROVIDER
 from ring_item import RingItem
 
 DEV = os.environ.get('DEV', 'true').lower() == 'true'
@@ -56,29 +58,6 @@ WIFI_POLL_MS = 3000
 TICK_MS = 33            # ~30 Hz, matching the Kivy render loop
 STREET_EVERY = 15       # street-name lookup every N ticks (~2 Hz is plenty)
 PAD_EVERY = 30          # gamepad-presence poll every N ticks (~1 Hz)
-
-# The mascot layout's character artwork is the owner's own image files, one
-# per mood, dropped into mascot/ (see mascot/README.md): neutral.* / happy.*
-# and optionally alert.*. MASCOT_DIR overrides the folder (capture harnesses).
-MASCOT_DIR = os.environ.get("MASCOT_DIR") or os.path.join(
-    os.path.dirname(os.path.abspath(__file__)), "mascot")
-# formats PySide6-Essentials can decode (no WebP — that plugin is in Addons)
-MASCOT_EXTS = (".png", ".svg", ".jpg", ".jpeg")
-
-
-def mascot_art(folder=None):
-    """{mood: file URL, or "" when that mood has no image} for Mascot.qml."""
-    folder = MASCOT_DIR if folder is None else folder
-    art = {}
-    for mood in MASCOT_MOODS:
-        art[mood] = ""
-        for ext in MASCOT_EXTS:
-            path = os.path.join(folder, mood + ext)
-            if os.path.isfile(path):
-                art[mood] = QUrl.fromLocalFile(path).toString()
-                break
-    return art
-
 
 # QML-side intro sweep timing (ms), from the shared spec
 _INTRO_QML = {
@@ -204,6 +183,11 @@ class SensorBridge(QObject):
     mascot_moodChanged = Signal()
     mascot_mood = Property(str, lambda s: s._mascot_mood,
                            notify=mascot_moodChanged)
+    # ...and, with an animated clip installed, which of its frames is up
+    # (decisions.MascotPose: 0 = rest pose .. last = full boost)
+    mascot_frameChanged = Signal()
+    mascot_frame = Property(int, lambda s: s._mascot_frame,
+                            notify=mascot_frameChanged)
     # readout colour thresholds (decisions.THRESHOLDS): the tiles never
     # hard-code a number the tell-tales could disagree with
     thr = Property('QVariantMap', lambda s: dict(THRESHOLDS), constant=True)
@@ -227,10 +211,14 @@ class SensorBridge(QObject):
                     constant=True)
     intro = Property('QVariantMap', lambda s: dict(_INTRO_QML), constant=True)
     media_art_icon = Property(int, lambda s: MEDIA_ART_ICON, constant=True)
-    # owner-supplied character images per mood ("" = none; resolved once at
-    # startup — restart the app after changing the files)
-    mascot_art = Property('QVariantMap', lambda s: dict(s._mascot_art),
+    # owner-supplied character artwork (mascot_art.py; resolved once at
+    # startup — restart the app after changing the files): one still per
+    # mood ("" = none), and the animated clip's cut frames, which QML loads
+    # as image://mascot/<n> (count 0 = no clip)
+    mascot_art = Property('QVariantMap', lambda s: dict(s._art.stills),
                           constant=True)
+    mascot_clip = Property('QVariantMap', lambda s: dict(s._art.clip),
+                           constant=True)
     layout_count = Property(int, lambda s: len(LAYOUT_NAMES), constant=True)
 
     active_layout = Property(int, lambda s: s._active_layout,
@@ -279,13 +267,19 @@ class SensorBridge(QObject):
         self._can_stale = False
         self._mascot = MascotMood()
         self._mascot_mood = "neutral"
-        self._mascot_art = mascot_art()
+        self._pose = MascotPose()
+        self._mascot_frame = 0
+        self._art = MascotArt()
         self._prev = {}   # last-emitted value per property (change detection)
 
         # boot bulb check: chase down the row + all-on, timed to end with the
         # gauges' startup sweep (RENDER_START_DELAY), cancelled by real CAN
         self._boot_t0 = time.monotonic()
         self._bulb = BulbCheck(RENDER_START_DELAY)
+
+    def mascot_frames(self):
+        """A new image provider serving the mascot clip's frames to QML."""
+        return self._art.provider()
 
     @Slot()
     def next_layout(self):
@@ -378,6 +372,9 @@ class SensorBridge(QObject):
                 now, state.map,
                 alert=demo_t is None and mascot_alert(self._pill_active),
                 valid=not self._can_stale)
+            self._mascot_frame = self._pose.sample(
+                now, state.map, len(self._art.frames),
+                valid=not self._can_stale and self._mascot_mood != "alert")
 
         self._emit_changes()
 
@@ -397,6 +394,7 @@ class SensorBridge(QObject):
         for name, v in (("gear_label", "N" if stale else str(state.gear_label)),
                         ("lambda_state", self._lambda_state),
                         ("mascot_mood", self._mascot_mood),
+                        ("mascot_frame", self._mascot_frame),
                         ("can_stale", self._can_stale),
                         ("night", bool(state.night)),
                         ("live", self._live),
@@ -455,6 +453,9 @@ def create_app(state):
 
     bridge = SensorBridge(state)
     view = QQuickView()
+    # the mascot clip's frames (the engine takes ownership of the provider;
+    # the bridge keeps the frames themselves alive)
+    view.engine().addImageProvider(MASCOT_PROVIDER, bridge.mascot_frames())
     # 4x MSAA smooths every drawn edge (arcs, ticks, needles, map ribbons).
     # Well within the Pi's V3D budget at 1920x720, but check the journal's
     # [map] redraw log after first deploy anyway.

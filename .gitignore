@@ -7,3 +7,10 @@ venv/
 
 # OS
 .DS_Store
+
+# Mascot artwork is the owner's own files: it lives in the working copy and
+# is deployed from there (deploy.sh rsyncs the folder, ignored or not), but
+# this repo is public, so it is never committed.
+mascot/*
+!mascot/README.md
+!mascot/mascot.json

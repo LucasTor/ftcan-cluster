@@ -1,52 +1,94 @@
 import QtQuick
 import QtQuick.Shapes
 
-// The mascot layout's character slot. It shows the OWNER'S OWN artwork: one
-// image file per mood dropped into mascot/ (neutral.* / happy.* / optional
-// alert.* — see mascot/README.md), resolved once at startup by
-// cluster_qml.mascot_art into sensors.mascot_art. Which mood is up is decided
-// Python-side (decisions.MascotMood -> sensors.mascot_mood): "neutral" off
-// boost, "happy" on boost, "alert" while a blinking tell-tale is active.
-// This item only renders: a cross-fade between the mood images, a small pop
-// when the mood turns happy, and a red pulse ring on alert. With no artwork
-// installed a plain icon-font face stands in so the slot is never empty.
+// The mascot layout's character slot. It shows the OWNER'S OWN artwork from
+// mascot/ (see mascot/README.md), resolved once at startup by mascot_art.py:
+//   - an animated clip (sensors.mascot_clip): its first frame is the rest
+//     pose and the pose follows the boost -- the more boost, the further
+//     through the clip, the last frame at full boost
+//     (sensors.mascot_frame); or
+//   - one still per mood (sensors.mascot_art): neutral / happy / alert,
+//     cross-faded.
+// Mood and frame are decided Python-side (decisions.MascotMood / MascotPose):
+// "neutral" off boost, "happy" on boost, "alert" while a blinking tell-tale
+// is active (the slot then rests and a red ring pulses). This item only
+// renders. With no artwork installed a plain icon-font face stands in so
+// the slot is never empty.
 Item {
     id: mascot
     width: 480
     height: 480
 
     readonly property string mood: sensors.mascot_mood
-    readonly property var art: sensors.mascot_art
-    readonly property bool hasArt: art.neutral !== "" || art.happy !== ""
-                                   || art.alert !== ""
-    // a file that fails to decode (truncated copy, unsupported format) must
-    // not leave an empty hole: fall back to the placeholder face
-    property bool broken: false
-    readonly property bool showArt: hasArt && !broken
+    readonly property var art: sensors.mascot_art       // {mood: url or ""}
+    readonly property var clip: sensors.mascot_clip     // {count, fps, round}
+    readonly property bool animated: clip.count > 0
     property bool alertRing: true      // red pulse ring around the slot on alert
     property bool showHint: true       // "add your art" caption on the placeholder
 
-    // best available image for a mood: its own file, else the nearest stand-in
-    // (no alert art -> the neutral image plus the red ring)
-    function artFor(m) {
-        if (m === "happy")
-            return art.happy || art.neutral || art.alert
-        if (m === "alert")
-            return art.alert || art.neutral || art.happy
-        return art.neutral || art.happy || art.alert
+    // ---- stills ----
+    // a file that fails to decode (truncated copy, unsupported format) counts
+    // as absent: the next best image, or the placeholder, stands in rather
+    // than an empty hole
+    property var failed: []
+    function firstUsable(urls) {
+        for (const u of urls)
+            if (u !== "" && failed.indexOf(u) < 0)
+                return u
+        return ""
     }
-    readonly property string want: showArt ? artFor(mood) : ""
+    // best available still for a mood: its own file, else the nearest
+    // stand-in (no alert art -> the neutral image plus the red ring). A clip
+    // plays neutral and happy itself, so only alert.* applies next to one.
+    function stillFor(m) {
+        if (animated)
+            return m === "alert" ? firstUsable([art.alert]) : ""
+        if (m === "happy")
+            return firstUsable([art.happy, art.neutral, art.alert])
+        if (m === "alert")
+            return firstUsable([art.alert, art.neutral, art.happy])
+        return firstUsable([art.neutral, art.happy, art.alert])
+    }
+    readonly property string want: stillFor(mood)
+    readonly property bool showArt: animated || want !== ""
     // distinct files only: moods sharing one image switch without a flicker
     readonly property var files: {
         const out = []
-        for (const m of ["neutral", "happy", "alert"])
+        for (const m of (animated ? ["alert"] : ["neutral", "happy", "alert"]))
             if (art[m] !== "" && out.indexOf(art[m]) < 0)
                 out.push(art[m])
         return out
     }
 
-    // the "just hit boost" pop — a plain scale bump on whatever is shown
-    onMoodChanged: if (mood === "happy" && visible) pop.restart()
+    // ---- clip playback ----
+    // The frames are cut in order rest pose -> boost pose and the bridge says
+    // which one the boost calls for; `pos` walks there at the clip's own
+    // frame rate, so a sudden jump in boost still plays as motion (and a
+    // change of mind mid-way turns around from wherever it is).
+    readonly property int target: animated
+        ? Math.max(0, Math.min(clip.count - 1, sensors.mascot_frame)) : 0
+    property real pos: 0
+    readonly property int frame: Math.round(pos)
+    onTargetChanged: play()
+    onVisibleChanged: play()
+    function play() {
+        tween.stop()
+        if (!visible || clip.fps <= 0) {    // hidden: animate nothing, just
+            pos = target                    // be on the right frame when shown
+            return
+        }
+        if (pos === target)
+            return
+        tween.from = pos
+        tween.to = target
+        tween.duration = Math.abs(target - pos) / clip.fps * 1000
+        tween.start()
+    }
+    NumberAnimation { id: tween; target: mascot; property: "pos" }
+
+    // the "just hit boost" pop for stills — a plain scale bump (a clip's own
+    // motion is the reaction)
+    onMoodChanged: if (mood === "happy" && visible && !animated) pop.restart()
     SequentialAnimation {
         id: pop
         NumberAnimation { target: stage; property: "scale"; to: 1.07
@@ -59,8 +101,7 @@ Item {
         id: stage
         anchors.fill: parent
 
-        // ---- owner artwork: one Image per file, all loaded up front (the
-        // model is constant, so the delegates are built exactly once) ----
+        // ---- owner artwork ----
         Item {
             anchors.fill: parent
             visible: mascot.showArt
@@ -68,6 +109,39 @@ Item {
             // sits on black, so opacity == the luminance scale Theme.d()
             // applies to every other informational colour)
             opacity: 1 - Theme.dim * 0.55
+
+            // the clip's frames: ready-made textures, one Image each, built
+            // once (the count is constant); playback only flips which one
+            // is visible, so it decodes and uploads nothing
+            Item {
+                anchors.fill: parent
+                // a round medallion sits just inside the alert ring
+                anchors.margins: mascot.clip.round
+                                 ? Math.round(mascot.width * 0.02) : 0
+                opacity: mascot.want === "" ? 1 : 0   // an alert still covers it
+                visible: mascot.animated && opacity > 0.01
+                Behavior on opacity { NumberAnimation { duration: 160 } }
+                Repeater {
+                    model: mascot.clip.count
+                    delegate: Image {
+                        anchors.fill: parent
+                        source: "image://mascot/" + index
+                        fillMode: Image.PreserveAspectFit
+                        visible: index === mascot.frame
+                    }
+                }
+                Rectangle {   // crisp rim over a medallion's edge
+                    anchors.fill: parent
+                    visible: mascot.clip.round
+                    radius: width / 2
+                    color: "transparent"
+                    border.width: 2
+                    border.color: Theme.hairline
+                }
+            }
+
+            // the stills: one Image per file, all loaded up front (the model
+            // is constant, so the delegates are built exactly once)
             Repeater {
                 model: mascot.files
                 delegate: Image {
@@ -83,12 +157,12 @@ Item {
                     visible: opacity > 0.01
                     Behavior on opacity { NumberAnimation { duration: 160 } }
                     onStatusChanged: if (status === Image.Error)
-                                         mascot.broken = true
+                        mascot.failed = mascot.failed.concat([modelData])
                 }
             }
         }
 
-        // ---- placeholder (no artwork installed): icon-font faces, in Theme
+        // ---- placeholder (no usable artwork): icon-font faces, in Theme
         // colours (which already carry the night dim) ----
         Item {
             anchors.fill: parent
@@ -135,7 +209,7 @@ Item {
                 anchors.horizontalCenter: parent.horizontalCenter
                 y: mascot.height * 0.80
                 horizontalAlignment: Text.AlignHCenter
-                text: "YOUR ART HERE\nmascot/neutral.png + happy.png"
+                text: "YOUR ART HERE\nmascot/ — see its README"
                 lineHeight: 1.25
                 font.family: Theme.fontMono
                 font.pixelSize: Math.max(12, Math.round(mascot.height * 0.034))

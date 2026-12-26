@@ -7,6 +7,7 @@ thresholds. (It also fed the retired Kivy build, removed 2026-08-07 — that's
 why it exists as a separate layer.) Pure Python: no Qt.
 """
 
+import math
 import os
 
 # --- engine state gate ---
@@ -309,6 +310,75 @@ class MascotMood:
         if alert:
             return "alert"
         return "happy" if self._happy else "neutral"
+
+
+# With an animated clip in the slot (mascot_art.py) the POSE follows the boost
+# itself, not the two-state mood: the clip's first frame is the rest pose,
+# its last frame comes up at MASCOT_POSE_FULL_BAR (owner's number), and the
+# frames in between are spread evenly over the boost range -- the more
+# boost, the further through the clip. With 30 frames one frame is only
+# 0.024 bar wide, about the ripple of a MAP signal, so the boost is smoothed
+# a little first and a frame, once shown, is held until the boost has fallen
+# clearly below it: the character must not tremble at a steady pressure.
+# (at rest wherever the mood machine calls it "off boost": that also keeps
+# the bench demo's 0.06 bar cruise at rest after a pull)
+MASCOT_POSE_START_BAR = MASCOT_HAPPY_OFF_BAR   # the pose moves above this...
+MASCOT_POSE_FULL_BAR = 0.75    # ...and the last frame comes up at this
+MASCOT_POSE_SMOOTH_S = 0.10    # low-pass time constant on the boost it follows
+MASCOT_POSE_SLACK_BAR = 0.03   # a frame is held this far below its own boost
+MASCOT_POSE_SETTLED_BAR = 0.001   # smoothed boost this close = arrived
+
+
+def mascot_pose(boost_bar):
+    """How far through the clip the mascot is at this boost: 0.0 .. 1.0."""
+    span = MASCOT_POSE_FULL_BAR - MASCOT_POSE_START_BAR
+    return min(1.0, max(0.0, (boost_bar - MASCOT_POSE_START_BAR) / span))
+
+
+class MascotPose:
+    """The clip frame to show: 0 (rest pose) .. count-1 (full boost).
+
+    Frame k of an n-frame clip comes up when the boost reaches the k-th of
+    n-1 equal steps from MASCOT_POSE_START_BAR to MASCOT_POSE_FULL_BAR (so
+    the last frame comes up exactly at the latter) and goes again once the
+    boost is MASCOT_POSE_SLACK_BAR below that; at or below the start it is
+    always the rest pose.
+
+    Pure logic: feed ``sample()`` every tick. ``valid`` is False whenever the
+    character must rest whatever the boost says: on alert (a blinking
+    tell-tale -- it must not celebrate while the row says the engine is being
+    hurt), during a CAN dropout.
+    """
+
+    def __init__(self):
+        self._frame = 0
+        self._boost = None     # the smoothed boost the pose follows
+        self._t = 0.0
+
+    def sample(self, now, boost_bar, count, valid=True):
+        if count < 2 or not valid:
+            self._frame, self._boost = 0, None
+            return 0
+        if self._boost is None or MASCOT_POSE_SMOOTH_S <= 0:
+            self._boost = boost_bar          # first sample: no history to blend
+        else:
+            dt = max(0.0, now - self._t)
+            self._boost += (boost_bar - self._boost) * (
+                1.0 - math.exp(-dt / MASCOT_POSE_SMOOTH_S))
+            if abs(boost_bar - self._boost) < MASCOT_POSE_SETTLED_BAR:
+                self._boost = boost_bar      # (a low-pass never quite arrives)
+        self._t = now
+        last = count - 1
+        x = mascot_pose(self._boost) * last          # position, in frames
+        if x <= 0.0:
+            self._frame = 0
+        else:
+            slack = MASCOT_POSE_SLACK_BAR * last / (
+                MASCOT_POSE_FULL_BAR - MASCOT_POSE_START_BAR)
+            rising = int(x)                           # shown on the way up
+            falling = min(last, int(x + slack))       # still held on the way down
+            self._frame = min(max(self._frame, rising), falling)
+        return self._frame
 
 
 def compute_alarms(state):

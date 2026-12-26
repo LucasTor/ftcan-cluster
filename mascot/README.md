@@ -1,8 +1,68 @@
 # Mascot layout artwork
 
-The fourth layout (`mascot`) shows a character in the middle of the dash whose
-expression follows the turbo. The artwork is **yours**: drop one image per mood
-into this folder and redeploy.
+The fourth layout (`mascot`) shows a character in the middle of the dash that
+reacts to the turbo. The artwork is **yours**: drop it into this folder and
+redeploy. Two ways to do it — an animated clip, or one still per mood.
+
+> **This folder is git-ignored** (everything but this README and
+> `mascot.json`): the repo is public and the artwork is your own business.
+> `./deploy.sh` copies the working folder, so ignored files still reach the
+> Pi. Delete the rule in `.gitignore` if you do want your files in git.
+
+## A clip that follows the boost
+
+| File | What it is |
+| --- | --- |
+| `mascot.webp` (or `mascot.gif`) | the clip: first frame = rest pose, last frame = full boost |
+| `mascot.json` | optional tuning, see below |
+| `alert.png` | optional still shown instead while a critical tell-tale blinks |
+
+The dash does not *play* the clip, it **scrubs** it with the boost: up to
+0.08 bar the first frame is up, at **0.75 bar** the last one comes up, and
+the frames in between are spread evenly over that range — more boost, further
+through the clip, and back again as the boost falls. The clip's own frame
+timing only sets how fast the slot may run through the frames when the boost
+jumps (a launch still plays as motion instead of teleporting to the last
+frame). The two numbers are `MASCOT_POSE_START_BAR` / `MASCOT_POSE_FULL_BAR`
+in `decisions.py`; next to them are the two that keep the character from
+trembling on a rippling boost signal (a 0.1 s smoothing, and a frame is held
+until the boost is 0.03 bar below the point where it came up).
+
+While a critical tell-tale blinks (lean/rich mixture, EGT, coolant, oil
+pressure) the character goes back to its rest pose and a red ring pulses
+around the slot — it never celebrates while the row says the engine is being
+hurt. If the CAN feed drops out it simply rests.
+
+- **Format:** animated WebP with a transparent background is best (real
+  alpha, clean edges on the black dash). An animated GIF works too. A clip
+  *without* transparency is shown as a round medallion (cropped to a circle
+  so its corners cannot cover the boost ring).
+- **Size:** 500×500 px is what the slot shows; bigger frames are scaled down
+  once at startup. Keep the figure inside a circle of radius 240 px around
+  the centre — the slot sits in a round ring.
+- **Frames:** in order rest → boost, up to 72 (a longer clip is thinned
+  evenly). Every frame should be a distinct pose: a repeated frame is a dead
+  zone on the boost scale.
+- If there is no `mascot.webp`/`mascot.gif`, any other `.gif` in the folder
+  is used as the clip.
+
+`mascot.json` is optional, and so is every key in it (a wrong value falls
+back to its default):
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `rest` | `0` | frame shown off boost |
+| `boost` | `-1` | frame at full boost (negative counts from the end) |
+| `fps` | `0` | source frames per second for the speed limit; 0 = the clip's own timing |
+| `shape` | `"auto"` | `"circle"` medallion, `"full"` frame, or `"auto"` (full if transparent) |
+| `focus` | `[0.5, 0.5]` | centre of the crop, 0..1 across the frame |
+| `zoom` | `1.0` | above 1 crops tighter around the focus |
+
+`rest`/`boost` let you use just part of a longer clip, e.g.
+`{"rest": 5, "boost": 12}`; `boost` may lie before `rest` (the clip then runs
+backwards).
+
+## One still per mood
 
 | File | Shown when | Required |
 | --- | --- | --- |
@@ -11,8 +71,7 @@ into this folder and redeploy.
 | `alert.png` | a blinking tell-tale is active (lean/rich mixture, EGT, coolant, oil pressure) | optional |
 
 - **Format:** PNG with a transparent background is best (the dash is pure
-  black). `.svg`, `.jpg` and `.jpeg` also load; WebP does not (the Pi's Qt
-  build has no WebP plugin).
+  black). `.svg`, `.webp`, `.jpg`, `.jpeg` and `.gif` also load.
 - **Size:** square, about 1000×1000 px. The image is fitted into the square
   slot keeping its aspect ratio and decoded at display size, so bigger files
   cost nothing at runtime.
@@ -23,8 +82,15 @@ into this folder and redeploy.
   that ring.
 - Without `alert.png` the neutral image is used for alerts; the red pulse ring
   around the slot is what signals the alarm.
-- With no files at all the layout shows a plain placeholder face.
 
-The files are read once at startup, so restart the service after changing them
-(`./deploy.sh` does). The thresholds live in `decisions.py` (`MASCOT_*`); the
-slot itself is `qml/Mascot.qml`.
+A clip wins over `neutral`/`happy` stills when both are present. With no files
+at all the layout shows a plain placeholder face; a file that fails to decode
+is skipped (the journal says which).
+
+Everything is read once at startup, so restart the service after changing
+files (`./deploy.sh` does). The journal confirms what was loaded, e.g.
+`[mascot] mascot.webp: 30 frames 500x500, 50.0 fps, full frame, cut in 0.10s`.
+The thresholds live in `decisions.py` (`MASCOT_*`), the file handling in
+`mascot_art.py`, the slot itself in `qml/Mascot.qml`. How the clip in use was
+made from a GIF (background removal, clean-up, in-between frames) is written
+up in `tools/mascot_clip/`.
