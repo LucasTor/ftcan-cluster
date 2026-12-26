@@ -17,7 +17,7 @@ do it — an animated clip, or one still per mood.
 | `mascot.png` | the clip as a **sprite sheet**: one PNG holding the frames in rows, first frame = rest pose, last frame = full boost |
 | `mascot.gif` | instead of the sheet: an animated GIF (256 colours, hard-edged transparency) |
 | `mascot.json` | optional tuning, see below |
-| `alert.png` | optional still shown instead while a critical tell-tale blinks |
+| `alert.png` | optional still shown instead while a critical tell-tale blinks red |
 
 The dash does not *play* the clip, it **scrubs** it with the boost: at
 **0.75 bar** the last frame comes up, the frames before it are spread evenly
@@ -27,16 +27,20 @@ slot may run through the frames when the boost jumps (a launch still plays
 as motion instead of teleporting to the last frame). The two numbers are
 `MASCOT_POSE_START_BAR` / `MASCOT_POSE_FULL_BAR` in `decisions.py`; next to
 them are the two that keep the character from trembling on a rippling boost
-signal: a 0.1 s smoothing, and a frame is held until the boost is 0.03 bar
-below the point where it came up (so the character first moves at 0.11 bar
-and is back at rest at 0.08).
+signal: a 0.1 s smoothing, and a frame, once shown, is held until the boost
+is 0.045 bar below the point where it came up. With a 30-frame clip that
+means: the character first moves at 0.125 bar and is back at rest at 0.08;
+the last frame comes up at 0.75 and stays until 0.705.
 
-While a critical tell-tale blinks (lean/rich mixture, EGT, coolant, oil
-pressure) the character goes back to its rest pose and a red ring pulses
-around the slot — it never celebrates while the row says the engine is being
-hurt — and it stays that way until a second after the last blink. If the
-CAN feed drops out it simply rests, and picks up again a quarter of a second
-after the data is back.
+While a critical tell-tale blinks **red** (lean mixture, EGT, coolant, oil
+pressure) the character goes back to its rest pose — quickly, in about a
+fifth of a second — and a red ring pulses around the slot: it never
+celebrates while the row says the engine is being hurt. It stays that way
+until a second after the tell-tale went out. The amber RICH warning does
+*not* do this: a rich mixture under boost is this engine's normal
+enrichment, and the lambda readout and its tell-tale already show it. If the
+CAN feed drops out, or the ECU stops sending the boost, the character simply
+rests, and picks up again a quarter of a second after the reading is back.
 
 At boot the layout runs the same self-test as the other gauges: the RPM bar,
 the shift LEDs and the boost ring sweep to full scale and back, and the clip
@@ -60,6 +64,9 @@ runs once to its last frame and back with them.
   plugin (it wants `libwebp.so.6`; Debian 12 has `.so.7`). The journal says
   so (`[mascot] not using mascot.webp: this build of Qt cannot read WebP`)
   and the dash moves on to the next file.
+- What a file *is* goes by its content, not its name: a PNG is read as a
+  sheet, a GIF as an animation, and anything else under a clip's name (a
+  JPEG, an SVG) is passed over with a line in the journal.
 - A clip *without* transparency is shown as a round medallion (cropped to a
   circle so its corners cannot cover the boost ring).
 - **Size:** 500×500 px is what the slot shows; bigger frames are scaled down
@@ -68,32 +75,47 @@ runs once to its last frame and back with them.
 - **Frames:** in order rest → boost, at least 2 and up to 72 (a longer clip
   is thinned evenly; a file with a single frame is not a clip — name a
   still `neutral.*`). Every frame should be a distinct pose: a repeated
-  frame is a dead zone on the boost scale.
+  frame is a dead zone on the boost scale. And every frame is a pose the
+  dash can *sit on* at a steady boost, so each one has to look right as a
+  still.
 - **Timing:** how fast the slot may run through the frames when the boost
   jumps. A sheet has no timing of its own: rest pose → boost pose takes
   0.58 s, unless `mascot.json` sets `fps`. In a GIF the frame delays are the
   speed limit (20 ms a frame = 50 frames a second; a delay of 10 ms or less
   counts as "not set" and plays at 10 a second, as it does in a browser).
+  Two limits apply whatever the file or `mascot.json` says: no more than
+  60 frames a second, and rest pose → boost pose never takes longer than
+  1.5 s — a character that cannot keep up with the boost gauge next to it
+  would be showing the wrong thing. The journal says when that made a clip
+  faster than its file.
 - **Weight:** the clip is cut into frames while the dash starts, and that
-  may take 2 seconds at most. A clip too heavy for that is cut short — the
-  frames cut by then are used, and the journal says so — so keep it at
-  500×500 px.
-- The dash tries `mascot.png`, `mascot.webp`, `mascot.gif` and then any
-  other `.gif` in the folder, in that order, and uses the first one it can
-  read; the journal has a line for each one it could not.
+  may take about 2 seconds at most. A clip too heavy for that is cut short —
+  the frames cut by then are used, and the journal says so — so keep it at
+  500×500 px. A file over 64 MB, a sheet over 40 megapixels or an animation
+  larger than 8000×8000 is not read at all.
+- **A damaged file:** a GIF that was cut off (an interrupted copy) loses the
+  frame it was cut in — and the one before it, when nothing shows that one
+  is whole — and plays the rest; a damaged PNG or WebP is not used. Either
+  way the journal says so.
+- The dash tries `mascot.png`, `mascot.webp`, `mascot.gif` and then other
+  `.gif` files in the folder, in that order, and uses the first one it can
+  read; the journal has a line for each one it could not (for the first
+  eight; a count for the rest). The 2 seconds are for all of them together,
+  so name the clip `mascot.*`: it is then looked at first.
 
-`mascot.json` is optional, and so is every key in it (a wrong value falls
-back to its default):
+`mascot.json` is optional, and so is every key in it. A value the dash cannot
+use falls back to its default, and the journal names it (`[mascot]
+mascot.json: not using "rest": 5.0 (a whole number is needed)`):
 
 | Key | Default | Meaning |
 | --- | --- | --- |
-| `rest` | `0` | frame shown off boost |
+| `rest` | `0` | frame shown off boost (a whole number) |
 | `boost` | `-1` | frame at full boost (negative counts from the end) |
-| `fps` | `0` | source frames per second for the speed limit; 0 = the clip's own timing |
+| `fps` | `0` | source frames per second for the speed limit, up to 120; 0 = the clip's own timing |
 | `frames` | `0` | sheet only: how many frames it holds; 0 = worked out from the picture |
 | `shape` | `"auto"` | `"circle"` medallion, `"full"` frame, or `"auto"` (full if transparent) |
 | `focus` | `[0.5, 0.5]` | centre of the crop, 0..1 across the frame |
-| `zoom` | `1.0` | above 1 crops tighter around the focus |
+| `zoom` | `1.0` | 1 to 8; above 1 crops tighter around the focus |
 
 `rest`/`boost` let you use just part of a longer clip, e.g.
 `{"rest": 5, "boost": 12}`; `boost` may lie before `rest` (the clip then runs
@@ -104,14 +126,17 @@ backwards).
 | File | Shown when | Required |
 | --- | --- | --- |
 | `neutral.png` | no boost (idle, cruise, CAN dropout, boot) | yes |
-| `happy.png` | on boost (above 0.15 bar, back to neutral below 0.08) | yes |
-| `alert.png` | a blinking tell-tale is active (lean/rich mixture, EGT, coolant, oil pressure) | optional |
+| `happy.png` | on boost: from 0.15 bar, until the boost has been below 0.08 for half a second | yes |
+| `alert.png` | a tell-tale blinks red (lean mixture, EGT, coolant, oil pressure) | optional |
 
-- **Format:** PNG with a transparent background is best (the dash is pure
-  black). `.svg`, `.webp`, `.jpg`, `.jpeg` and `.gif` also load.
+- **Format:** PNG with a transparent background (the dash is pure black).
+  `.svg`, `.jpg`, `.jpeg` and `.gif` also load. **`.webp` does not load on
+  the car** (see above): the journal says so and the next file of that mood,
+  if there is one, is used instead.
 - **Size:** square, about 1000×1000 px. The image is fitted into the square
-  slot keeping its aspect ratio and decoded at display size, so bigger files
-  cost nothing at runtime.
+  slot keeping its aspect ratio. Stills are decoded in the background, so a
+  big file does not hold the boot — but the slot stays empty until its
+  picture is decoded, so there is nothing to gain from very large files.
 - Keep the character the same size and position in every file, or it will
   appear to jump when the mood changes (the images cross-fade in place).
 - Keep the figure inside the circle inscribed in the square: the slot sits in
@@ -124,9 +149,23 @@ A clip wins over `neutral`/`happy` stills when both are present. With no files
 at all the layout shows a plain placeholder face; a file that fails to decode
 is skipped (the journal says which).
 
+## Checking what the dash loaded
+
 Everything is read once at startup, so restart the service after changing
-files (`./deploy.sh` does). The journal confirms what was loaded, e.g.
-`[mascot] mascot.png: 30 frames 500x500, 50.0 fps, full frame, cut in 0.15s`.
+files (`./deploy.sh` does). The journal (`./logs.sh`) always ends its
+`[mascot]` lines with one that says what the slot shows:
+
+```
+[mascot] mascot.png: 30 frames 500x500, 50.0 fps, full frame, cut in 0.13s, id a4e022bb
+[mascot] no clip; stills: neutral.png, happy.png
+[mascot] no artwork in /home/lucas/can-cluster/mascot: showing the placeholder face
+```
+
+The `id` is a checksum of the clip file. `./deploy.sh` prints the same id for
+the file it sends (`character artwork: mascot.png (id a4e022bb)`), so if the
+two numbers match the Pi is showing the file you just deployed. Lines before
+it explain any file that was not used (`[mascot] not using <file>: <why>`).
+
 The thresholds live in `decisions.py` (`MASCOT_*`), the file handling in
 `mascot_art.py`, the slot itself in `qml/Mascot.qml`. How the clip in use was
 made from a GIF (background removal, clean-up, in-between frames) is written

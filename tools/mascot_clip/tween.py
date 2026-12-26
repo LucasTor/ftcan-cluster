@@ -37,14 +37,29 @@ resumes and a changed plan only renders what is new; delete it to redo.
 
 Real frames are copied through untouched. Output: seq_dir/f00..f29.png,
 980x1200 RGBA, all in register.
+
+Third pass. A review of every frame as a still found the interpolator's own
+in-betweens wanting in more places than the mouth: the head tipping back
+(8>9: no ink line on the ear, a ghosted eye, a second nose inside the nose)
+and one frame of 5>7 whose eye highlight had faded out. Those frames are now
+bent real drawings too, made with onesided3.py (bent3 below): the motion is
+measured on the whole guide, not filled in across everything the two
+drawings disagree about (between 8 and 9 that is the entire head, and the
+frames hardly moved), and it is smoothed before the drawing is bent, which is
+what keeps lines from tearing and highlights from being pulled to a point.
+The interpolator and the upscaler are started at the lowest priority.
 """
 import os, shutil, subprocess, sys
 import numpy as np
+import cv2
 from PIL import Image
 from scipy import ndimage as ndi
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # (python -I leaves the script's folder out)
 from onesided import one_sided
+from onesided3 import one_sided3
+
+cv2.setNumThreads(2)
 
 KEY_ONLY = "--key-only" in sys.argv
 cut, work, seq = (os.path.abspath(p) for p in sys.argv[1:] if not p.startswith("--"))
@@ -66,6 +81,12 @@ def bent(t, keep, guide=None):
     return ("bent", t, keep, t if guide is None else guide)
 
 
+def bent3(t, keep, guide=None, smooth=16):
+    """The same idea, the third-pass way (onesided3.py): the motion measured on
+    the whole guide and smoothed over `smooth` px before the drawing is bent."""
+    return ("bent3", t, keep, t if guide is None else guide, smooth)
+
+
 # The in-betweens of each gap, by time (0 = the earlier pose, 1 = the later
 # one): more of them where the pose changes more, evenly spaced. A plain
 # number is the interpolator's own in-between at that time.
@@ -74,8 +95,9 @@ def bent(t, keep, guide=None):
 # behind it, the mouth appears) and around its middle (0.45-0.55) the
 # interpolator only has a smear to offer, eye and nose half one pose and
 # half the other. The dash can rest on any frame, so no frame is taken from
-# there: the middle one sits at 0.40, still a clean drawing, and the
-# sequence steps over the rest like the original animation did.
+# there, and none of this gap's frames is the interpolator's own any more
+# (see "Third pass" below): the sequence steps over the middle like the
+# original animation did.
 #
 # 9>10 is where the mouth opens, which the interpolator can only fade in
 # (0.43-0.78 is a smear of one strength or another). All six are bent real
@@ -83,28 +105,38 @@ def bent(t, keep, guide=None):
 # to the step take their motion from the neighbouring guide, which is still
 # all one drawing -- the guides at 3/7 and 4/7 are half each, in shape too,
 # and a drawing bent onto them gets a torn ear base or a kinked jaw.
-PLAN = [even(4), even(5), (1 / 6, 2 / 6, 0.40, 4 / 6, 5 / 6),
+# Third pass, as judged frame by frame:
+#  5>7   3 and 4 are drawing 7 bent (the interpolator loses the far eye's highlight at 0.6, and a soft frame between
+#        two sharp ones shows); 1 and 2 stay the interpolator's, which lowers the eyelid gradually.
+#  8>9   all five bent: drawing 8 up to 0.44, drawing 9 from 0.60 -- the drawing changes in ONE step (14 > 15), as in
+#        the original animation. The frames next to the step take their motion from a guide further out (1/3, 0.75).
+#  10>12 27 and 28 are drawing 12 bent (teeth stay cream, no smear in the gap under the ear); 25 and 26 stay the
+#        interpolator's: drawing 10 bent that far keeps its ear too thin and the ear pops at the change of drawing.
+PLAN = [(0.2, 0.4, bent3(0.55, "b", guide=0.6), bent3(0.75, "b", guide=0.8)),
+        even(5),
+        (bent3(0.15, "a", guide=1 / 6), bent3(0.30, "a"), bent3(0.44, "a", guide=1 / 3),
+         bent3(0.60, "b", guide=0.75), bent3(0.80, "b")),
         (bent(1 / 7, "a"), bent(2 / 7, "a"), bent(3 / 7, "a", guide=2 / 7),
          bent(4 / 7, "b", guide=5 / 7), bent(5 / 7, "b"), bent(6 / 7, "b")),
-        even(4)]
+        (0.2, 0.4, bent3(0.50, "b", guide=0.6), bent3(0.72, "b", guide=0.8))]
 NATIVE = (245, 300)
 BACKS = (("k", (0, 0, 0)), ("g", (0, 255, 0)))
 CROSS = ndi.generate_binary_structure(2, 1)
 
-plan, n = [], 0                       # (sequence number, key | (a, b, t) | (a, b, t, keep, guide time))
+plan, n = [], 0                       # (sequence number, key | (a, b, t) | (a, b, t, keep, guide time[, smooth]))
 for gap, (a, b) in enumerate(zip(KEYS, KEYS[1:])):
     plan.append((n, a)); n += 1
     for step in PLAN[gap]:
         plan.append((n, (a, b) + (step[1:] if isinstance(step, tuple) else (step,)))); n += 1
 plan.append((n, KEYS[-1]))
 tweens = [(i, s) for i, s in plan if not isinstance(s, int) and len(s) == 3]      # the interpolator's own
-bends = [(i, s) for i, s in plan if not isinstance(s, int) and len(s) == 5]       # bent real drawings
+bends = [(i, s[:5]) for i, s in plan if not isinstance(s, int) and len(s) >= 5]   # bent real drawings (either way)
 
 
 def label(s):
     if isinstance(s, int):
         return "K%d" % s
-    return "%d>%d@%.2f" % s[:3] + ("" if len(s) == 3 else "=%d bent" % (s[0] if s[3] == "a" else s[1]))
+    return "%d>%d@%.2f" % s[:3] + ("" if len(s) == 3 else "=%d bent%s" % (s[0] if s[3] == "a" else s[1], "3" if len(s) == 6 else ""))
 
 
 print(len(plan), "frames:", " ".join(f"{i}:{label(s)}" for i, s in plan), flush=True)
@@ -119,7 +151,7 @@ def interpolate(tag, a, b, t):
     raw = raw_path(tag, a, b, t)
     if not readable(raw):
         base = os.path.join(work, tag)
-        r = subprocess.run(["./rife-ncnn-vulkan", "-0", os.path.join(base, "key", f"f{a:02d}.png"),
+        r = subprocess.run(["nice", "-n", "19", "./rife-ncnn-vulkan", "-0", os.path.join(base, "key", f"f{a:02d}.png"),
                             "-1", os.path.join(base, "key", f"f{b:02d}.png"), "-s", f"{t:.4f}",
                             "-o", raw, "-m", "rife-v4.6", "-x", "-z"],
                            cwd=RIFE, capture_output=True, text=True)
@@ -153,7 +185,7 @@ def render(tag, back):
     if tag == "k":                    # the guides of the bent frames: black only, and used as they come
         for i, (a, b, t, keep, tg) in bends:
             interpolate(tag, a, b, tg)
-    r = subprocess.run(["./realesrgan-ncnn-vulkan", "-i", os.path.join(base, "small"), "-o", os.path.join(base, "up"),
+    r = subprocess.run(["nice", "-n", "19", "./realesrgan-ncnn-vulkan", "-i", os.path.join(base, "small"), "-o", os.path.join(base, "up"),
                         "-n", "realesr-animevideov3", "-s", "4", "-f", "png"], cwd=ESR, capture_output=True, text=True)
     assert all(readable(os.path.join(base, "up", f"f{i:02d}.png")) for i, _ in tweens), r.stderr[-400:]
     print(f"{tag} re-enlarged", flush=True)
@@ -168,6 +200,15 @@ for i, s in plan:
     dst = os.path.join(seq, f"f{i:02d}.png")
     if isinstance(s, int):
         shutil.copy(os.path.join(cut, f"f{s:02d}.png"), dst)
+        continue
+    if len(s) == 6:                   # one real drawing, bent onto the interpolator's pose: third-pass way
+        a, b, t, keep, tg, smooth = s
+        scale = t / tg if keep == "a" else (1.0 - t) / (1.0 - tg)
+        frame, mended, moved = one_sided3(os.path.join(cut, f"f{a if keep == 'a' else b:02d}.png"),
+                                          raw_path("k", a, b, tg), scale, smooth=smooth)
+        Image.fromarray(frame, "RGBA").save(dst)
+        print(f"f{i:02d} {a}>{b} t={t:.2f}: drawing {a if keep == 'a' else b} bent (guide {tg:.3f} x {scale:.2f}, "
+              f"smoothed {smooth} px), motion mended in {mended} px, largest move {moved:.0f} px", flush=True)
         continue
     if len(s) == 5:                   # one real drawing, bent onto the interpolator's pose
         a, b, t, keep, tg = s
