@@ -45,6 +45,33 @@ Rectangle {
         carouselTarget = sensors.active_layout
         carouselPos = sensors.active_layout
         _lastActive = sensors.active_layout
+        checkSlots()
+    }
+    // The list of layouts (decisions.LAYOUT_NAMES) and the LayoutSlots below
+    // are two edits that must agree. Say so once at startup when they do
+    // not, instead of drawing a wrong screen in silence: a slot without an
+    // entry is never shown, an entry without a slot is an empty screen.
+    function checkSlots() {
+        const names = sensors.layout_names
+        const seen = []
+        for (let i = 0; i < root.children.length; i++) {
+            const slot = root.children[i]
+            if (slot.isLayoutSlot !== true)
+                continue
+            if (names.indexOf(slot.name) < 0)
+                console.warn("Main.qml: LayoutSlot \"" + slot.name
+                             + "\" is not in decisions.LAYOUT_NAMES ("
+                             + names.join(", ") + "): it is never shown")
+            else if (seen.indexOf(slot.name) >= 0)
+                console.warn("Main.qml: more than one LayoutSlot is named \""
+                             + slot.name + "\": they are drawn over each other")
+            seen.push(slot.name)
+        }
+        for (const name of names)
+            if (seen.indexOf(name) < 0)
+                console.warn("Main.qml: layout \"" + name
+                             + "\" of decisions.LAYOUT_NAMES has no LayoutSlot:"
+                             + " it is an empty screen")
     }
     Connections {
         target: sensors
@@ -64,6 +91,10 @@ Rectangle {
     // each slot finds its place in the carousel by name (decisions.LAYOUT_NAMES)
     component LayoutSlot: Item {
         property string name
+        readonly property bool isLayoutSlot: true     // for checkSlots()
+        // -1: no such layout. That slot has no place in the carousel and
+        // stays hidden (the wrap below would put it on the last layout's
+        // position, on top of that layout).
         readonly property int index: sensors.layout_names.indexOf(name)
         width: root.width
         height: root.height
@@ -77,7 +108,7 @@ Rectangle {
             return r > n / 2 ? r - n : r
         }
         y: rel * root.height
-        visible: y > -root.height && y < root.height
+        visible: index >= 0 && y > -root.height && y < root.height
     }
     LayoutSlot { name: "mascot"; MascotLayout {} }
     LayoutSlot { name: "turbo"; TurboLayout {} }

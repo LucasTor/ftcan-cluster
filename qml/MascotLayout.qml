@@ -1,8 +1,8 @@
 import QtQuick
 
 // Mascot view: the character slot is the hero, dead centre
-// (Mascot.qml — neutral off boost, happy on boost, alert under a blinking
-// tell-tale), inside a boost charge ring. Two digital wings flank it:
+// (Mascot.qml — neutral off boost, happy on boost, alert under a red
+// blinking tell-tale), inside a boost charge ring. Two digital wings flank it:
 //   left  — RPM number + GEAR (the gear box doubles as the shift lamp),
 //           shift LEDs over a segmented RPM bar with the redline, then SPEED
 //   right — BOOST + LAMBDA, then a 3x3 grid of vitals
@@ -47,14 +47,27 @@ Item {
     // the slot is hidden it stops back at 0.
     property real introPos: 0          // 0..1 through the sweep
     property bool introDone: false
+    // The hand-over to live data. When the sweep ends with the engine data
+    // already there (a slow start, or a slot shown late during boot), the
+    // bar and the ring go from the sweep's 0 to the live value in that same
+    // moment, and that step has to ease like any other: so their smoothing
+    // is switched on by a flag of its own, set BEFORE introDone changes what
+    // they draw. (Bound to introDone itself the Behaviors were still off
+    // when the value changed: a one-frame jump.) The character does its
+    // part in Mascot.qml: it walks up from the rest pose the sweep ended on.
+    property bool introSmooth: false
+    function introEnd() {
+        introSmooth = true
+        introDone = true
+    }
     SequentialAnimation {
         id: introSweep
         running: layout.visible && !layout.introDone
         onRunningChanged: if (!running) {
             layout.introPos = 0
-            if (sensors.live) layout.introDone = true
+            if (sensors.live) layout.introEnd()
         }
-        onFinished: layout.introDone = true
+        onFinished: layout.introEnd()
         PauseAnimation { duration: sensors.intro.pause }
         NumberAnimation { target: layout; property: "introPos"; to: 1
             duration: sensors.intro.sweep; easing.type: Easing.OutCubic }
@@ -65,7 +78,7 @@ Item {
     Connections {   // (the bridge's first tick also announces live = false)
         target: sensors
         function onLiveChanged() {
-            if (sensors.live && !introSweep.running) layout.introDone = true
+            if (sensors.live && !introSweep.running) layout.introEnd()
         }
     }
 
@@ -159,7 +172,7 @@ Item {
                                 : layout.introPos * boostRing.maxValue
         warnFrom: sensors.thr.boost_warn
         active: layout.showing || !layout.introDone
-        smoothed: layout.introDone
+        smoothed: layout.introSmooth
     }
     Mascot {
         x: 710; y: 128
@@ -222,7 +235,7 @@ Item {
         shiftRpm: layout.shiftRpm
         ledStart: layout.ledStart
         flashOn: layout.flashOn
-        smoothed: layout.introDone
+        smoothed: layout.introSmooth
     }
 
     Rule { x: layout.leftX; y: layout.rule2 }
@@ -317,7 +330,10 @@ Item {
         label: "BATTERY"; unit: "V"
         active: layout.showing
         value: sensors.battery.toFixed(1)
-        warn: sensors.battery < sensors.thr.batt_low
+        // the bridge's verdict (decisions.channel_levels, as on the turbo
+        // layouts): 0.0 V is "no reading yet", not a flat battery, and the
+        // dip while cranking is not one either
+        warn: sensors.levels.battery === 2
     }
     MascotVital {
         x: layout.rightX + 208; y: layout.rule3 + 24
