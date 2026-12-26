@@ -14,3 +14,10 @@ venv/
 mascot/*
 !mascot/README.md
 !mascot/mascot.json
+
+# The clip tools' downloads and work folders (models, binaries, the owner's
+# frames at every stage) stay out of git like the artwork itself: only the
+# scripts and their README are tracked.
+tools/mascot_clip/*
+!tools/mascot_clip/*.py
+!tools/mascot_clip/README.md

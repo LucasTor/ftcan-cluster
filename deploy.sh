@@ -24,6 +24,10 @@
 #   ./deploy.sh --no-ro     Deploy files but leave the Pi writable (iterating)
 #   ./deploy.sh --status    Report current filesystem mode and exit
 #
+# The mascot layout's character artwork (mascot/, not in git) travels with the
+# files when it is in the folder this script is run from; with none there, the
+# Pi's own copy is left alone. See mascot/README.md.
+#
 # Connection settings (override via environment if they change):
 #   PI_HOST=192.168.0.153 PI_USER=lucas PI_PASS=lucas ./deploy.sh
 #
@@ -210,8 +214,46 @@ make_readonly() {
 
 # --- file deploy -------------------------------------------------------------
 
+# The mascot layout's character files (mascot/) are the owner's own and are not
+# in git, so a checkout can be without them: they reach the Pi only by lying in
+# the mascot/ folder this script is run from. Prints the artwork files found
+# there, one name per line (everything but the README, the settings file and
+# dot-files).
+mascot_art_files() {
+  local f
+  for f in "$SCRIPT_DIR"/mascot/*; do
+    [ -f "$f" ] || continue
+    case "${f##*/}" in
+      README.md|mascot.json) ;;
+      *) printf '%s\n' "${f##*/}" ;;
+    esac
+  done
+}
+
+# The id the app prints for a clip in its "[mascot] ..." journal line: the
+# CRC-32 of the file, which gzip leaves in the last 8 bytes of its output.
+file_id() {
+  gzip -1 -c < "$1" 2>/dev/null | tail -c 8 | od -An -tx1 | awk 'NF >= 4 { print $4 $3 $2 $1 }'
+}
+
 deploy_files() {
   echo "==> Syncing files to $PI_HOST:$PI_DEST ..."
+  # Say which character artwork travels. With none here, the copy below must
+  # not wipe what the Pi already has (the second rsync runs with --delete).
+  local art name keep_art=""
+  art="$(mascot_art_files)"
+  if [ -n "$art" ]; then
+    while IFS= read -r name; do
+      echo "    character artwork: $name (id $(file_id "$SCRIPT_DIR/mascot/$name" || true))"
+    done <<ART
+$art
+ART
+  else
+    keep_art="--filter='P /mascot/*'"
+    echo "    NOTE: mascot/ holds no character artwork here (it is not in git)."
+    echo "          Files the Pi already has in its mascot/ folder are left alone;"
+    echo "          a Pi without any shows the placeholder face. See mascot/README.md."
+  fi
   # Stage to a user-writable temp dir (no sudo needed for the network copy).
   # Retry on transient ssh failures (exit 255), same as the other helpers.
   local tries=0
@@ -231,7 +273,7 @@ deploy_files() {
   pi_sudo <<EOF
 set -e
 mkdir -p "$PI_DEST"
-rsync -a --delete --exclude '.git/' /tmp/can-cluster-stage/ "$PI_DEST"/
+rsync -a --delete --exclude '.git/' $keep_art /tmp/can-cluster-stage/ "$PI_DEST"/
 chown -R root:root "$PI_DEST"
 rm -rf /tmp/can-cluster-stage
 

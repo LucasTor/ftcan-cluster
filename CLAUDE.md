@@ -46,7 +46,8 @@ rolling back to Kivy would mean checking out a pre-removal commit and deploying 
 ## You cannot see the screen — how to verify
 
 - The app runs headless via systemd `can-cluster.service` → `/usr/local/bin/start-can-cluster.sh`
-  → `poetry run python start_cluster_qml.py`. Confirm health with the journal (you're in the
+  → the poetry venv's own `python start_cluster_qml.py` (`poetry run` only as a fallback —
+  see "Boot time"). Confirm health with the journal (you're in the
   `systemd-journal` group, no sudo): `./logs.sh`, `./logs.sh gpio`, `./logs.sh 100`.
   "Service active, 0 restarts, no traceback" = it built the scene and is running.
 - **For visual checks, render locally and screenshot.** This Mac has a real display: run a
@@ -146,7 +147,7 @@ deploy.
   lists the same DataID as a PowerFT ECU measure, which the gate drops. `log_realtime()` prints
   each measure's sender ProductID for discovery.
 
-## The map layout (third layout, `map`)
+## The map layout (`map`, fifth in the carousel)
 
 - **NFS-style perspective street map** of São Marcos - RS at the car's GPS position:
   heading-up, car chevron fixed near the bottom, glowing tapered road ribbons (triangle
@@ -985,7 +986,7 @@ map HUD has no coords readout, and shows the top-left NowPlaying.) **DEPLOYED
 2026-08-06: it is the car's boot service** (installed by `tools/pi/make_permanent.sh`;
 launcher env: eglfs + `tools/pi/eglfs_kms.json` → /dev/dri/card1, `QSG_RENDER_LOOP=basic`,
 `CAN_DEBUG=false`; map redraw ~2 ms/frame on the Pi). Notable behaviours: layouts
-switch via an infinite vertical carousel slide (300 ms; every switch slides up — a
+switch via an infinite vertical carousel slide (600 ms; every switch slides up — a
 continuous `carouselPos` only ever advances and slots sit at wrapped offsets), the view
 runs 4x MSAA, and night mode is **palette-level** —
 `Theme.d()` dims informational colours to ~45% while tell-tales, alarms, the shift
