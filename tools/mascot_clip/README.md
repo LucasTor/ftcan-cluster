@@ -31,7 +31,7 @@ with 16 GB of RAM; no GPU (everything ran on 4 CPU cores):
 | 3 | `realesrgan-ncnn-vulkan -n realesr-animevideov3 -s 4 -i clean -o up4c` (and `all_src` → `all_up4`) | 4× enlargement to 980×1200 |
 | 4 | `plate.py all_up4 plate` | rebuilds the empty room ("clean plate"): the camera never moves, so the median of every frame's uncovered pixels is the backdrop |
 | 5 | `cut.py up4c plate cut` | cuts the figure out: BiRefNet matte made binary, pockets of backdrop removed by subtracting the plate, edge pulled one pixel into the ink line and re-softened, rim colours re-estimated |
-| 6 | `tween.py cut tw seq` | the in-betweens (see below): 6 distinct poses + 24 in-betweens = 30 frames |
+| 6 | `tween.py cut tw seq` | the in-betweens (see below): 6 distinct poses + 24 in-betweens = 30 frames. 18 are the interpolator's; the 6 where the mouth opens are real drawings bent into place (`onesided.py`, which `tween.py` calls) |
 | 7 | `pack.py seq out --delay 20` | fits the smallest circle enclosing every frame's silhouette to radius 240 in a 500×500 canvas and writes `out/mascot.webp` (lossless, every frame a keyframe) |
 
 Then `out/mascot.webp` → `mascot/mascot.webp`, and restart the app.
@@ -62,7 +62,29 @@ Then `out/mascot.webp` → `mascot/mascot.webp`, and restart the app.
   restores ink lines and flat colour. `rife-anime`, plain v4.6 without the
   augmentation, and interpolating at GIF size were all clearly worse. The
   in-betweens are machine-made morphs, not drawings: fine in motion and as
-  stills, a little odd at the two biggest jumps if you look for it.
+  stills where the pose only *moves*. Around the middle of the biggest move
+  (8>9, the head tipping back) there is only a smear on offer, so no frame
+  is taken from 0.45-0.55 of that gap.
+- **Where a part appears out of nothing, do not interpolate -- bend.** The
+  mouth is shut in one drawing and wide open in the next (9>10), and an
+  interpolator can only fade the open mouth in: a pink smear at every time
+  from 0.43 to 0.78, with every model. The first pack had those frames and
+  the owner spotted one at once on the sprite sheet ("blurry"). The fix
+  (`onesided.py`): the interpolator's frame is used only as a guide to
+  *where everything is* at that time, and ONE of the two real drawings is
+  bent onto it with dense optical flow (OpenCV DIS, measured on grey and on
+  each colour channel). Nothing is blended, so the frame is as sharp as the
+  drawing it came from, and its transparency is bent along with it. Three
+  frames keep the mouth shut, three have it open: it opens in one step
+  (sequence frames 20 -> 21: 0.57 bar on the way up, 0.54 on the way down), which is how the
+  original animation opens it, while the head keeps moving smoothly through
+  that step. Two details that mattered: where the two drawings disagree
+  about what is there, the guide says nothing about motion, so the motion
+  there is filled in smoothly from around it; and the guides right next to
+  the step (3/7, 4/7) are half one drawing and half the other in *shape*
+  too, so those two frames take the motion measured on the next guide out
+  and carry it on in a straight line. Bending the drawing onto its own
+  half-and-half guide gave a torn ear base and a kinked jaw.
 - **Transparency through an RGB-only interpolator:** render each in-between
   twice, over black and over green. The black render *is* the premultiplied
   colour (what a black dash shows), and the difference of the two green
@@ -71,6 +93,12 @@ Then `out/mascot.webp` → `mascot/mascot.webp`, and restart the app.
   mixed into blue cannot be told from a blue-green colour.
 - **Animated WebP:** Pillow with `lossless=True, minimize_size=False,
   allow_mixed=False, kmin=1, kmax=1` (every frame a full keyframe) decodes
-  bit-exact in Qt 6.7.3's `QImageReader`. The app treats frame delays under
-  20 ms as "not set" (`mascot_art.MIN_DELAY_MS`), hence `--delay 20`: 50 fps
-  as the speed limit, rest → full boost in 0.58 s (the GIF took 0.49 s).
+  bit-exact in Qt 6.7.3's `QImageReader`. `--delay 20` packs it at 50 fps,
+  which the app takes as the speed limit for running through the frames:
+  rest → full boost in 0.58 s (the GIF took 0.49 s). (A delay of 10 ms or
+  less counts as "not set" and plays at 10 fps, as in browsers --
+  `mascot_art.UNSET_DELAY_MAX_MS`.)
+- **Checking a pack:** look at the frames on black AND on white. The
+  interpolator's in-betweens carry a faint dark fringe that only shows on a
+  light background (invisible on the dash); a frame that looks soft on the
+  sprite sheet is soft on the dash too.

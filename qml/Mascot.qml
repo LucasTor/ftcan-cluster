@@ -24,6 +24,10 @@ Item {
     readonly property var clip: sensors.mascot_clip     // {count, fps, round}
     // (count is 0 or at least 2: one frame is not a clip, mascot_art.py)
     readonly property bool animated: clip.count > 1
+    // the layout's boot self-test: 0..1 = show the clip that far through,
+    // whatever the boost (the character goes through its motion once while
+    // the gauges sweep); -1 = not testing, follow the bridge
+    property real selfTest: -1
     property bool alertRing: true      // red pulse ring around the slot on alert
     property bool showHint: true       // "add your art" caption on the placeholder
 
@@ -69,7 +73,9 @@ Item {
     readonly property int target: animated
         ? Math.max(0, Math.min(clip.count - 1, sensors.mascot_frame)) : 0
     property real pos: 0
-    readonly property int frame: Math.round(pos)
+    readonly property int frame: selfTest >= 0
+        ? Math.round(Math.min(1, selfTest) * Math.max(0, clip.count - 1))
+        : Math.round(pos)
     onTargetChanged: play()
     onVisibleChanged: play()
     function play() {

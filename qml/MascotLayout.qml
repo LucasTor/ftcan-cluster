@@ -1,6 +1,6 @@
 import QtQuick
 
-// Mascot view (fourth layout): the character slot is the hero, dead centre
+// Mascot view: the character slot is the hero, dead centre
 // (Mascot.qml — neutral off boost, happy on boost, alert under a blinking
 // tell-tale), inside a boost charge ring. Two digital wings flank it:
 //   left  — RPM number + GEAR (the gear box doubles as the shift lamp),
@@ -23,8 +23,12 @@ Item {
     readonly property real redlineRpm: 5500
     readonly property real shiftRpm: sensors.thr.shift_rpm        // 6000
     readonly property real ledStart: sensors.thr.shift_start_rpm  // 3500
-    readonly property real rpm: showing ? sensors.rpm : 0
-    readonly property bool shifting: rpm >= shiftRpm
+    // what the rpm bar and its LEDs draw: the boot self-test's sweep until
+    // that is done, then the engine. The shift indication (strobe, gear box)
+    // is for live data only -- the self-test lights solid.
+    readonly property real rpm: !introDone ? introPos * maxRpm
+                                : showing ? sensors.rpm : 0
+    readonly property bool shifting: showing && sensors.rpm >= shiftRpm
 
     readonly property real boost: Math.max(0, sensors.map)
     readonly property bool overBoost: showing && sensors.map > sensors.thr.boost_warn
@@ -33,6 +37,37 @@ Item {
     readonly property real egtMax: Math.max(sensors.egt1, sensors.egt2,
                                             sensors.egt3, sensors.egt4)
     readonly property bool egtActive: egtMax > Theme.egtActiveMin
+
+    // boot self-test, like every other layout (the pattern, comments and
+    // traps are TurboLayout's): on the shared intro timing the rpm bar with
+    // its LEDs and the boost ring run 0 -> full scale -> 0, and the
+    // character goes through its clip with them, rest pose -> boost pose ->
+    // rest. The numbers stay blank until the data is live. It finishes on
+    // its own clock; only a slot on screen during boot plays it, and while
+    // the slot is hidden it stops back at 0.
+    property real introPos: 0          // 0..1 through the sweep
+    property bool introDone: false
+    SequentialAnimation {
+        id: introSweep
+        running: layout.visible && !layout.introDone
+        onRunningChanged: if (!running) {
+            layout.introPos = 0
+            if (sensors.live) layout.introDone = true
+        }
+        onFinished: layout.introDone = true
+        PauseAnimation { duration: sensors.intro.pause }
+        NumberAnimation { target: layout; property: "introPos"; to: 1
+            duration: sensors.intro.sweep; easing.type: Easing.OutCubic }
+        PauseAnimation { duration: sensors.intro.dialHold }
+        NumberAnimation { target: layout; property: "introPos"; to: 0
+            duration: sensors.intro.back; easing.type: Easing.OutCubic }
+    }
+    Connections {   // (the bridge's first tick also announces live = false)
+        target: sensors
+        function onLiveChanged() {
+            if (sensors.live && !introSweep.running) layout.introDone = true
+        }
+    }
 
     // a tell-tale's own verdict (decisions.compute_pills), so a readout can
     // never disagree with the icon above it
@@ -116,16 +151,20 @@ Item {
     // =================== centre: the hero ===================
     // ring first, so the slot's artwork always draws over it
     MascotRing {
+        id: boostRing
         x: 960 - width / 2
         y: 378 - height / 2
         radius: 270
-        value: layout.boost
+        value: layout.introDone ? layout.boost
+                                : layout.introPos * boostRing.maxValue
         warnFrom: sensors.thr.boost_warn
-        active: layout.showing
+        active: layout.showing || !layout.introDone
+        smoothed: layout.introDone
     }
     Mascot {
         x: 710; y: 128
         width: 500; height: 500
+        selfTest: layout.introDone ? -1 : layout.introPos
     }
 
     // =================== left wing ===================
@@ -135,7 +174,7 @@ Item {
         // nearest 10: the last digit of a raw 30 Hz rpm is only noise
         value: (Math.round(sensors.rpm / 10) * 10).toString()
         tint: layout.shifting ? Theme.gaugeShiftText
-            : layout.rpm > layout.redlineRpm ? Theme.gaugeRedline
+            : sensors.rpm > layout.redlineRpm ? Theme.gaugeRedline
             : Theme.gaugeCenter
     }
 
@@ -183,6 +222,7 @@ Item {
         shiftRpm: layout.shiftRpm
         ledStart: layout.ledStart
         flashOn: layout.flashOn
+        smoothed: layout.introDone
     }
 
     Rule { x: layout.leftX; y: layout.rule2 }

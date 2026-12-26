@@ -15,6 +15,7 @@ Item {
     property real shiftRpm: 6000
     property real ledStart: 3500
     property bool flashOn: true        // shared strobe phase (the layout's timer)
+    property bool smoothed: true       // false: the bar follows rpm exactly (boot sweep)
 
     width: 600
     height: 92
@@ -25,10 +26,13 @@ Item {
         (rpm - ledStart) / (shiftRpm - ledStart))) * 20)
     readonly property real redFrac: redlineFrom / maxRpm
     // bar position: a short Behavior smooths the 30 Hz steps (no frame
-    // timer); off while hidden so a hidden layout animates nothing
+    // timer); off while hidden so a hidden layout animates nothing. A
+    // Behavior starts over at every change, so a value that changes every
+    // frame (the boot sweep, itself an animation) would stand still under
+    // it: that one is drawn as it comes.
     property real frac: Math.max(0, Math.min(1, rpm / maxRpm))
     Behavior on frac {
-        enabled: tach.visible
+        enabled: tach.visible && tach.smoothed
         NumberAnimation { duration: 110 }
     }
 

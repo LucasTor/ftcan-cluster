@@ -30,7 +30,8 @@ Running in the car ([full video](docs/cluster-demo.mp4)):
   FUEL, BRAKE, 2-STEP, etc. Plus a standalone **WIFI** pill (top-left, hidden unless connected).
 - **No-CAN demo mode** — after ~3 s with no CAN frames (on a bench), an animated drive loop
   plays so the cluster is alive without the car. Real data takes over the moment it appears.
-- **Mascot layout** — one of the switchable layouts puts a character in the middle of the dash
+- **Mascot layout** — the layout the dash boots into (the first of six you can switch
+  between) puts a character in the middle of the dash
   that reacts to the turbo, ringed by a boost gauge and flanked by RPM / shift LEDs / speed on
   the left and boost / lambda / nine vitals on the right. Give it an animated clip and the
   boost scrubs through it (rest pose off boost, last frame at 0.75 bar), or one still per mood

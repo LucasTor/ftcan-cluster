@@ -12,6 +12,7 @@ Item {
     property real maxValue: 2.0     // full circle (same range as the detail tile)
     property real warnFrom: 0       // red zone start, bar (sensors.thr.boost_warn)
     property bool active: true      // false = blank state: the ring sits empty
+    property bool smoothed: true    // false: follow the value exactly (boot sweep)
     property real radius: 270       // arc centreline
 
     width: 2 * radius + 48
@@ -21,10 +22,11 @@ Item {
     readonly property real warnFrac: Math.max(0, Math.min(1, warnFrom / maxValue))
     readonly property real target: active
         ? Math.max(0, Math.min(1, value / maxValue)) : 0
-    // a short Behavior smooths the 30 Hz steps (no per-frame timer)
+    // a short Behavior smooths the 30 Hz steps (no per-frame timer); see
+    // MascotTach for why the boot sweep goes round it
     property real frac: target
     Behavior on frac {
-        enabled: ring.visible        // a hidden layout animates nothing
+        enabled: ring.visible && ring.smoothed   // a hidden layout animates nothing
         NumberAnimation { duration: 140 }
     }
     readonly property bool over: frac > warnFrac

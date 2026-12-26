@@ -22,6 +22,14 @@ This matters where the interpolator FADES a part out instead of moving it
 fading away, and it comes out as such -- keyed from a single green render it
 came out as a teal patch, green having leaked into the blue.
 
+One stretch is made differently. Between the fourth and fifth pose the
+mouth opens -- shut in one drawing, wide open in the next -- and there the
+interpolator can only fade the open mouth in (a pink smear, whatever model
+or time is tried). Those six frames are ONE real drawing each, bent onto the
+interpolator's pose (onesided.py): three with the mouth shut, three with it
+open, so the mouth opens in one step, as it does in the original animation,
+and every frame is as sharp as a real one.
+
 --key-only redoes just that last step on an existing work dir. The
 interpolator's own output (<work>/<g|k>/raw/<a>_<b>_<t x 1000>.png, about
 a minute a frame on a CPU) is kept between runs, so an interrupted run
@@ -35,6 +43,9 @@ import numpy as np
 from PIL import Image
 from scipy import ndimage as ndi
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # (python -I leaves the script's folder out)
+from onesided import one_sided
+
 KEY_ONLY = "--key-only" in sys.argv
 cut, work, seq = (os.path.abspath(p) for p in sys.argv[1:] if not p.startswith("--"))
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -47,27 +58,74 @@ def even(n):
     return tuple(j / (n + 1) for j in range(1, n + 1))
 
 
-# In-between times per gap (0 = the earlier pose, 1 = the later one): more
-# of them where the pose changes more, evenly spaced -- except 8>9. That is
-# the biggest change in the clip (the head tips back, an ear goes behind it,
-# the mouth appears) and around its middle (0.45-0.55) the interpolator
-# only has a smear to offer, eye and nose half one pose and half the other.
-# The dash can rest on any frame, so no frame is taken from there: the
-# middle one sits at 0.40, still a clean drawing, and the sequence steps
-# over the rest like the original animation did.
-TIMES = [even(4), even(5), (1 / 6, 2 / 6, 0.40, 4 / 6, 5 / 6), even(6), even(4)]
+def bent(t, keep, guide=None):
+    """An in-between that is one real drawing ("a" the earlier, "b" the later)
+    bent onto the interpolator's pose at time t -- see onesided.py. guide:
+    measure the motion on the interpolator's frame at that time instead and
+    carry it on in a straight line to t."""
+    return ("bent", t, keep, t if guide is None else guide)
+
+
+# The in-betweens of each gap, by time (0 = the earlier pose, 1 = the later
+# one): more of them where the pose changes more, evenly spaced. A plain
+# number is the interpolator's own in-between at that time.
+#
+# 8>9 is the biggest change in the clip (the head tips back, an ear goes
+# behind it, the mouth appears) and around its middle (0.45-0.55) the
+# interpolator only has a smear to offer, eye and nose half one pose and
+# half the other. The dash can rest on any frame, so no frame is taken from
+# there: the middle one sits at 0.40, still a clean drawing, and the
+# sequence steps over the rest like the original animation did.
+#
+# 9>10 is where the mouth opens, which the interpolator can only fade in
+# (0.43-0.78 is a smear of one strength or another). All six are bent real
+# drawings: the earlier one up to 3/7, the later one from 4/7. The two next
+# to the step take their motion from the neighbouring guide, which is still
+# all one drawing -- the guides at 3/7 and 4/7 are half each, in shape too,
+# and a drawing bent onto them gets a torn ear base or a kinked jaw.
+PLAN = [even(4), even(5), (1 / 6, 2 / 6, 0.40, 4 / 6, 5 / 6),
+        (bent(1 / 7, "a"), bent(2 / 7, "a"), bent(3 / 7, "a", guide=2 / 7),
+         bent(4 / 7, "b", guide=5 / 7), bent(5 / 7, "b"), bent(6 / 7, "b")),
+        even(4)]
 NATIVE = (245, 300)
 BACKS = (("k", (0, 0, 0)), ("g", (0, 255, 0)))
 CROSS = ndi.generate_binary_structure(2, 1)
 
-plan, n = [], 0                       # (sequence number, key or (a, b, t))
+plan, n = [], 0                       # (sequence number, key | (a, b, t) | (a, b, t, keep, guide time))
 for gap, (a, b) in enumerate(zip(KEYS, KEYS[1:])):
     plan.append((n, a)); n += 1
-    for t in TIMES[gap]:
-        plan.append((n, (a, b, t))); n += 1
+    for step in PLAN[gap]:
+        plan.append((n, (a, b) + (step[1:] if isinstance(step, tuple) else (step,)))); n += 1
 plan.append((n, KEYS[-1]))
-tweens = [(i, s) for i, s in plan if not isinstance(s, int)]
-print(len(plan), "frames:", " ".join(f"{i}:{'K%d' % s if isinstance(s, int) else '%d>%d@%.2f' % s}" for i, s in plan), flush=True)
+tweens = [(i, s) for i, s in plan if not isinstance(s, int) and len(s) == 3]      # the interpolator's own
+bends = [(i, s) for i, s in plan if not isinstance(s, int) and len(s) == 5]       # bent real drawings
+
+
+def label(s):
+    if isinstance(s, int):
+        return "K%d" % s
+    return "%d>%d@%.2f" % s[:3] + ("" if len(s) == 3 else "=%d bent" % (s[0] if s[3] == "a" else s[1]))
+
+
+print(len(plan), "frames:", " ".join(f"{i}:{label(s)}" for i, s in plan), flush=True)
+
+
+def raw_path(tag, a, b, t):
+    return os.path.join(work, tag, "raw", f"{a:02d}_{b:02d}_{round(t * 1000):03d}.png")
+
+
+def interpolate(tag, a, b, t):
+    """The interpolator's in-between of drawings a and b at time t, over one backdrop."""
+    raw = raw_path(tag, a, b, t)
+    if not readable(raw):
+        base = os.path.join(work, tag)
+        r = subprocess.run(["./rife-ncnn-vulkan", "-0", os.path.join(base, "key", f"f{a:02d}.png"),
+                            "-1", os.path.join(base, "key", f"f{b:02d}.png"), "-s", f"{t:.4f}",
+                            "-o", raw, "-m", "rife-v4.6", "-x", "-z"],
+                           cwd=RIFE, capture_output=True, text=True)
+        assert readable(raw), r.stderr[-400:]
+        print(f"{tag} {a}>{b}@{t:.3f} interpolated", flush=True)
+    return raw
 
 
 def readable(path):
@@ -90,15 +148,11 @@ def render(tag, back):
         on = Image.new("RGB", c.size, back); on.paste(c, (0, 0), c)
         on.save(os.path.join(base, "key", f"f{k:02d}.png"))
     for i, (a, b, t) in tweens:
-        raw = os.path.join(base, "raw", f"{a:02d}_{b:02d}_{round(t * 1000):03d}.png")
-        if not readable(raw):
-            r = subprocess.run(["./rife-ncnn-vulkan", "-0", os.path.join(base, "key", f"f{a:02d}.png"),
-                                "-1", os.path.join(base, "key", f"f{b:02d}.png"), "-s", f"{t:.4f}",
-                                "-o", raw, "-m", "rife-v4.6", "-x", "-z"],
-                               cwd=RIFE, capture_output=True, text=True)
-            assert readable(raw), r.stderr[-400:]
-            print(f"{tag} f{i:02d} interpolated", flush=True)
-        Image.open(raw).convert("RGB").resize(NATIVE, Image.LANCZOS).save(os.path.join(base, "small", f"f{i:02d}.png"))
+        Image.open(interpolate(tag, a, b, t)).convert("RGB").resize(NATIVE, Image.LANCZOS).save(
+            os.path.join(base, "small", f"f{i:02d}.png"))
+    if tag == "k":                    # the guides of the bent frames: black only, and used as they come
+        for i, (a, b, t, keep, tg) in bends:
+            interpolate(tag, a, b, tg)
     r = subprocess.run(["./realesrgan-ncnn-vulkan", "-i", os.path.join(base, "small"), "-o", os.path.join(base, "up"),
                         "-n", "realesr-animevideov3", "-s", "4", "-f", "png"], cwd=ESR, capture_output=True, text=True)
     assert all(readable(os.path.join(base, "up", f"f{i:02d}.png")) for i, _ in tweens), r.stderr[-400:]
@@ -114,6 +168,13 @@ for i, s in plan:
     dst = os.path.join(seq, f"f{i:02d}.png")
     if isinstance(s, int):
         shutil.copy(os.path.join(cut, f"f{s:02d}.png"), dst)
+        continue
+    if len(s) == 5:                   # one real drawing, bent onto the interpolator's pose
+        a, b, t, keep, tg = s
+        frame, _, _, _, info = one_sided(os.path.join(cut, f"f{a:02d}.png"), os.path.join(cut, f"f{b:02d}.png"),
+                                         raw_path("k", a, b, tg), t, keep == "b", tg)
+        Image.fromarray(frame, "RGBA").save(dst)
+        print(f"f{i:02d} {a}>{b} t={t:.2f}: drawing {a if keep == 'a' else b} bent, {info}", flush=True)
         continue
     K = np.asarray(Image.open(os.path.join(work, "k", "up", f"f{i:02d}.png")).convert("RGB")).astype(np.float64)
     G = np.asarray(Image.open(os.path.join(work, "g", "up", f"f{i:02d}.png")).convert("RGB")).astype(np.float64)

@@ -1,8 +1,9 @@
 # Mascot layout artwork
 
-The fourth layout (`mascot`) shows a character in the middle of the dash that
-reacts to the turbo. The artwork is **yours**: drop it into this folder and
-redeploy. Two ways to do it — an animated clip, or one still per mood.
+The `mascot` layout — the first in the carousel, the one the dash boots
+into — shows a character in the middle of the dash that reacts to the turbo.
+The artwork is **yours**: drop it into this folder and redeploy. Two ways to
+do it — an animated clip, or one still per mood.
 
 > **This folder is git-ignored** (everything but this README and
 > `mascot.json`): the repo is public and the artwork is your own business.
@@ -17,21 +18,28 @@ redeploy. Two ways to do it — an animated clip, or one still per mood.
 | `mascot.json` | optional tuning, see below |
 | `alert.png` | optional still shown instead while a critical tell-tale blinks |
 
-The dash does not *play* the clip, it **scrubs** it with the boost: up to
-0.08 bar the first frame is up, at **0.75 bar** the last one comes up, and
-the frames in between are spread evenly over that range — more boost, further
-through the clip, and back again as the boost falls. The clip's own frame
-timing only sets how fast the slot may run through the frames when the boost
-jumps (a launch still plays as motion instead of teleporting to the last
-frame). The two numbers are `MASCOT_POSE_START_BAR` / `MASCOT_POSE_FULL_BAR`
-in `decisions.py`; next to them are the two that keep the character from
-trembling on a rippling boost signal (a 0.1 s smoothing, and a frame is held
-until the boost is 0.03 bar below the point where it came up).
+The dash does not *play* the clip, it **scrubs** it with the boost: at
+**0.75 bar** the last frame comes up, the frames before it are spread evenly
+from 0.08 bar to there — more boost, further through the clip, and back
+again as the boost falls. The clip's own frame timing only sets how fast the
+slot may run through the frames when the boost jumps (a launch still plays
+as motion instead of teleporting to the last frame). The two numbers are
+`MASCOT_POSE_START_BAR` / `MASCOT_POSE_FULL_BAR` in `decisions.py`; next to
+them are the two that keep the character from trembling on a rippling boost
+signal: a 0.1 s smoothing, and a frame is held until the boost is 0.03 bar
+below the point where it came up (so the character first moves at 0.11 bar
+and is back at rest at 0.08).
 
 While a critical tell-tale blinks (lean/rich mixture, EGT, coolant, oil
 pressure) the character goes back to its rest pose and a red ring pulses
 around the slot — it never celebrates while the row says the engine is being
-hurt. If the CAN feed drops out it simply rests.
+hurt — and it stays that way until a second after the last blink. If the
+CAN feed drops out it simply rests, and picks up again a quarter of a second
+after the data is back.
+
+At boot the layout runs the same self-test as the other gauges: the RPM bar,
+the shift LEDs and the boost ring sweep to full scale and back, and the clip
+runs once to its last frame and back with them.
 
 - **Format:** animated WebP with a transparent background is best (real
   alpha, clean edges on the black dash). An animated GIF works too. A clip
@@ -40,9 +48,17 @@ hurt. If the CAN feed drops out it simply rests.
 - **Size:** 500×500 px is what the slot shows; bigger frames are scaled down
   once at startup. Keep the figure inside a circle of radius 240 px around
   the centre — the slot sits in a round ring.
-- **Frames:** in order rest → boost, up to 72 (a longer clip is thinned
-  evenly). Every frame should be a distinct pose: a repeated frame is a dead
-  zone on the boost scale.
+- **Frames:** in order rest → boost, at least 2 and up to 72 (a longer clip
+  is thinned evenly; a file with a single frame is not a clip — name a
+  still `neutral.*`). Every frame should be a distinct pose: a repeated
+  frame is a dead zone on the boost scale.
+- **Timing:** the frame delays in the file are the speed limit (20 ms a
+  frame = 50 frames a second). A delay of 10 ms or less counts as "not set"
+  and plays at 10 a second, as it does in a browser.
+- **Weight:** the clip is cut into frames while the dash starts, and that
+  may take 2 seconds at most. A clip too heavy for that is cut short — the
+  frames cut by then are used, and the journal says so — so keep it at
+  500×500 px.
 - If there is no `mascot.webp`/`mascot.gif`, any other `.gif` in the folder
   is used as the clip.
 
