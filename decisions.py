@@ -267,39 +267,78 @@ def compute_pills(state):
 
 # --- mascot layout (`mascot`) ---
 # The character in the middle of that layout mirrors the turbo: neutral off
-# boost, happy on boost. Hysteresis plus a short minimum dwell keep a manifold
+# boost, happy on boost. Hysteresis plus a release delay keep a manifold
 # pressure hovering around atmospheric (part-throttle cruise, the 2-step
-# building) from strobing the face. A blinking tell-tale always wins — the
-# character must never look happy while the row says the engine is being
-# hurt — so the alert set IS the blinking pills (one source of truth: retune
-# a tell-tale threshold and the face follows).
-MASCOT_HAPPY_ON_BAR = 0.15     # boost above this -> happy
-MASCOT_HAPPY_OFF_BAR = 0.08    # ...and back to neutral below this
-MASCOT_MIN_DWELL_S = 0.5       # hold a boost mood at least this long
+# building) from strobing the face: it turns happy at once above
+# MASCOT_HAPPY_ON_BAR, and goes back to neutral only after the boost has
+# stayed below MASCOT_HAPPY_OFF_BAR for MASCOT_MIN_DWELL_S without a break.
+# The delay is on the way out only, so the throttle cut of a gear change
+# (0.15-0.3 s without boost) never drops the face in the middle of a pull,
+# and the face is never late for the boost. The price: a single sample above
+# the on threshold shows happy for the length of the dwell.
+MASCOT_HAPPY_ON_BAR = 0.15     # boost above this -> happy, at once
+MASCOT_HAPPY_OFF_BAR = 0.08    # neutral again once it has stayed below this...
+MASCOT_MIN_DWELL_S = 0.5       # ...for this long without interruption
+# A RED blinking tell-tale always wins -- the character must never look happy
+# while the row says the engine is being hurt -- so the alert set is the
+# blinking pills (one source of truth: retune a tell-tale threshold and the
+# face follows). An AMBER verdict does not alert: amber is a caution, the
+# only amber blinking verdict is lambda RICH, a rich mixture is ordinary
+# enrichment under boost on this engine, and the owner's wish for this layout
+# is "happy when there is boost" -- an amber pill must not send the character
+# to its rest pose in the middle of a pull. (The pill and the LAMBDA digits
+# still show the amber RICH.)
 MASCOT_ALERT_KEYS = tuple(k for k, _icon, _color, blinks in PILLS if blinks)
+MASCOT_CAUTION_VERDICTS = ("amber",)   # pill verdicts that do not alert
 # The tell-tales are bare comparisons, so a reading sitting right at its
-# threshold (coolant creeping through 100 °C, lambda hovering at the rich
-# limit in a pull) switches one on and off many times a second. The alert is
-# therefore entered at once but only left this long after the last blink.
+# threshold (coolant creeping through 100 °C, lambda hovering at the lean
+# limit) switches one on and off many times a second. The alert is therefore
+# entered at once but only left this long after the last sample that had it.
+# The price: a tell-tale that is on for a single tick rests the character
+# for this long, also in the middle of a pull.
 MASCOT_ALERT_HOLD_S = 1.0
-# The first CAN frame after a dropout proves the bus is back, not that the
-# boost reading is fresh (it may be the EGT module's or the fuel sender's):
-# the mascot waits this long before it reacts to anything again.
+# When the boost reading becomes usable again (see map_fresh) the mascot
+# still waits this long before it reacts to the boost: the readings the
+# tell-tales judge come in other frames than MAP and may not be in yet, and
+# a happy face must not come up ahead of a red tell-tale. (An alert needs no
+# such wait: it shows in the very tick the row does.)
 MASCOT_RESUME_GRACE_S = 0.25
+# With a clip, the walk back to the rest pose runs this many times the
+# clip's own frame rate when the character has to rest AT ONCE (an alert, or
+# the engine data gone): at the clip's own rate the boost pose would stay up
+# for the clip's whole length (0.58 s for the 30-frame clip) beside the red
+# ring or beside readouts that already show dashes. Still a walk, not a cut:
+# 0.19 s for that clip. Every other move keeps the clip's rate.
+MASCOT_REST_HURRY = 3.0
 MASCOT_MOODS = ("neutral", "happy", "alert")
 
 
 def mascot_alert(pills):
-    """True while any blinking (critical) tell-tale in ``pills`` is active."""
-    return any(pills.get(k) for k in MASCOT_ALERT_KEYS)
+    """True while a blinking (critical) tell-tale in ``pills`` is active with
+    a red verdict. A pill's value is True, or the colour name that overrides
+    its own ("red" lean / "amber" rich for lambda); amber does not alert."""
+    for key in MASCOT_ALERT_KEYS:
+        verdict = pills.get(key)
+        if verdict and verdict not in MASCOT_CAUTION_VERDICTS:
+            return True
+    return False
+
+
+def map_fresh(state):
+    """True while the boost reading itself is current: a CAN frame carrying
+    MAP arrived within NO_CAN_DEMO_DELAY. CAN activity alone does not say
+    that -- the EGT-4 module and the fuel sender keep the bus alive with the
+    ECU silent, and after a dropout their frames can be the first back."""
+    return state.since_map() <= NO_CAN_DEMO_DELAY
 
 
 class MascotGate:
-    """Whether the mascot may react to the readings at all: not while there
-    is nothing real to react to (CAN dropout), and not for the first
+    """Whether the mascot may react to the BOOST: not while there is no
+    usable boost reading (the caller decides that: a CAN dropout, or the ECU
+    alone silent -- ``map_fresh``), and not for the first
     MASCOT_RESUME_GRACE_S after that ends. Pure logic: feed ``sample()``
-    every tick and hand the result to ``MascotMood`` / ``MascotPose`` as
-    their ``valid``."""
+    every tick and hand the result to ``MascotMood`` as its ``boost_valid``
+    and to ``MascotPose`` as its ``valid``."""
 
     def __init__(self):
         self._since = None    # when the readings became usable
@@ -317,32 +356,53 @@ class MascotMood:
     """The mascot's expression: 'neutral' / 'happy' / 'alert'.
 
     Pure logic (like ``BulbCheck``): feed ``sample()`` every tick and render
-    the returned mood. ``valid`` is False while there is nothing real to
-    react to (``MascotGate``) — the face rests at neutral. ``alert`` (a
-    blinking tell-tale is on) shows at once and is held for
-    MASCOT_ALERT_HOLD_S after the last sample that had it.
+    the returned mood.
+
+    * happy in the very sample the boost is above MASCOT_HAPPY_ON_BAR;
+      neutral again in the first sample at which the boost has been below
+      MASCOT_HAPPY_OFF_BAR for MASCOT_MIN_DWELL_S, every sample in between
+      included (one sample at or above it starts the wait again). So a happy
+      face lasts at least the dwell; a neutral one can be as short as the
+      boost makes it.
+    * ``alert`` (a red blinking tell-tale is on, ``mascot_alert``) shows at
+      once and is held for MASCOT_ALERT_HOLD_S after the last sample that had
+      it; what the boost did meanwhile shows when it ends.
+    * ``boost_valid`` False -- no boost reading to go by (``MascotGate``) --
+      or a boost that is not a finite number: never 'happy', and what the
+      boost did before is forgotten. The alert is left alone: the tell-tale
+      row is on screen all the same, and the character has to agree with it
+      (the ECU silent while the EGT-4 module still reports a hot cylinder).
+    * ``valid`` False -- nothing real to react to at all (a CAN dropout,
+      where the row's engine tell-tales are dark too): 'neutral', and
+      everything above is forgotten (the alert and its hold too; an alert
+      input that is still on comes straight back with the next valid
+      sample).
     """
 
     def __init__(self):
         self._happy = False
-        self._flip_t = None    # time of the last neutral<->happy flip
+        self._low_t = None     # since when the boost has been below OFF
         self._alert_t = None   # time of the last sample with the alert on
 
-    def sample(self, t, boost_bar, alert=False, valid=True):
+    def sample(self, t, boost_bar, alert=False, valid=True, boost_valid=True):
         if not valid:
             self._happy = False
-            self._flip_t = self._alert_t = None
+            self._low_t = self._alert_t = None
             return "neutral"
-        want = self._happy
-        if self._happy and boost_bar < MASCOT_HAPPY_OFF_BAR:
-            want = False
-        elif not self._happy and boost_bar > MASCOT_HAPPY_ON_BAR:
-            want = True
-        if want != self._happy and (
-                self._flip_t is None
-                or t - self._flip_t >= MASCOT_MIN_DWELL_S):
-            self._happy = want
-            self._flip_t = t
+        if not boost_valid or not math.isfinite(boost_bar):
+            self._happy = False
+            self._low_t = None
+        else:
+            if boost_bar > MASCOT_HAPPY_ON_BAR:
+                self._happy = True
+            if not self._happy or boost_bar >= MASCOT_HAPPY_OFF_BAR:
+                self._low_t = None
+            else:
+                if self._low_t is None:
+                    self._low_t = t
+                if t - self._low_t >= MASCOT_MIN_DWELL_S:
+                    self._happy = False
+                    self._low_t = None
         if alert:
             self._alert_t = t
         elif (self._alert_t is not None
@@ -358,15 +418,37 @@ class MascotMood:
 # its last frame comes up at MASCOT_POSE_FULL_BAR (owner's number), and the
 # frames in between are spread evenly over the boost range -- the more
 # boost, the further through the clip. With 30 frames one frame is only
-# 0.024 bar wide, about the ripple of a MAP signal, so the boost is smoothed
-# a little first and a frame, once shown, is held until the boost has fallen
-# clearly below it: the character must not tremble at a steady pressure.
+# 0.0231 bar wide, about the ripple of a MAP signal, so a frame, once shown,
+# is held until the boost has fallen MASCOT_POSE_SLACK_BAR below where it
+# came up: the character must not tremble at a steady pressure.
+# The slack is wider than the ripple it has to ignore (+-0.02 bar = 0.04 bar
+# peak to peak), and that makes it a guarantee, not a tuning: a pressure
+# that stays inside a window narrower than the slack can move the pose one
+# way only, whatever its shape or frequency (slow hunting, a square wave,
+# white noise). At 0.03 bar it was narrower than the ripple, and only the
+# low-pass hid that, for ripple faster than about 1.5 Hz. The low-pass stays
+# for the spikes.
+# What the slack costs, for the owner's 30-frame clip (bar; for another clip
+# of n frames: step = 0.67 / (n - 1)):
+#   leaves the rest pose at 0.125 (start + slack), back at rest at 0.080
+#   frame k (2..29) comes up at 0.08 + k * 0.0231 and goes 0.045 lower
+#   the last frame comes up at 0.750 and is kept down to 0.705
+#   the mouth opens (frame 20 -> 21) at 0.565 and shuts again at 0.520
+#   frame 1 is only ever passed through: up between 0.125 and 0.126, down
+#   between 0.081 and 0.080
+# From rest the character goes straight to the frame the boost has reached,
+# and coming down it keeps the frame a slack above the boost until it is at
+# the start, so frames 1 .. int(slack / step) - 1 are never asked for
+# (slack / step is 1.95 for 30 frames): none for up to 30 frames, frame 1
+# for 31-45, frames 1-2 for 46-60 (a 48-frame clip), frames 1-3 for 61-72
+# (mascot_art.MAX_FRAMES). QML walks through them on the way, so nothing is
+# skipped on screen.
 # (at rest wherever the mood machine calls it "off boost": that also keeps
 # the bench demo's 0.06 bar cruise at rest after a pull)
 MASCOT_POSE_START_BAR = MASCOT_HAPPY_OFF_BAR   # at rest up to this...
 MASCOT_POSE_FULL_BAR = 0.75    # ...and the last frame comes up at this
 MASCOT_POSE_SMOOTH_S = 0.10    # low-pass time constant on the boost it follows
-MASCOT_POSE_SLACK_BAR = 0.03   # a frame is held this far below its own boost
+MASCOT_POSE_SLACK_BAR = 0.045  # a frame is held this far below its own boost
 MASCOT_POSE_SETTLED_BAR = 0.001   # smoothed boost this close = arrived
 
 
@@ -379,18 +461,34 @@ def mascot_pose(boost_bar):
 class MascotPose:
     """The clip frame to show: 0 (rest pose) .. count-1 (full boost).
 
-    Frame k of an n-frame clip comes up when the boost reaches the k-th of
-    n-1 equal steps from MASCOT_POSE_START_BAR to MASCOT_POSE_FULL_BAR (so
-    the last frame comes up exactly at the latter) and goes again once the
-    boost is MASCOT_POSE_SLACK_BAR below that. The rest pose has the same
-    band on its other side: at or below the start it is always the rest
-    pose, and the character only leaves it once the boost is
-    MASCOT_POSE_SLACK_BAR above the start.
+    The boost is low-passed (MASCOT_POSE_SMOOTH_S) and measured in frames:
+    x = (boost - MASCOT_POSE_START_BAR) / step, step = (MASCOT_POSE_FULL_BAR
+    - MASCOT_POSE_START_BAR) / (count - 1), limited to 0 .. count-1; s is
+    MASCOT_POSE_SLACK_BAR in the same unit. Then:
+
+    * at or below the start (x <= 0) it is the rest pose, always;
+    * the rest pose is kept until x reaches s (the boost is the slack above
+      the start), and then the frame is int(x) at once -- which is frame 1
+      only while s < 2;
+    * a frame k above that one comes up when x reaches k (the last frame
+      exactly at MASCOT_POSE_FULL_BAR) and goes when x falls below k - s
+      (the boost is the slack below where the frame came up);
+    * coming down the frame is therefore int(x + s) until the start is
+      reached, which is never less than int(s): frames 1 .. int(s) - 1 are
+      never returned, and frame int(s) goes only at the start (see the
+      numbers above the constants).
+
+    So a boost that stays inside any window narrower than the slack moves
+    the frame in one direction only (the low-pass keeps the boost it
+    follows inside the window of the boost it is given).
 
     Pure logic: feed ``sample()`` every tick. ``valid`` is False whenever the
-    character must rest whatever the boost says: on alert (a blinking
+    character must rest whatever the boost says: on alert (a red blinking
     tell-tale -- it must not celebrate while the row says the engine is being
-    hurt), during a CAN dropout (``MascotGate``).
+    hurt), with no usable boost reading (``MascotGate``). A boost that is not
+    a finite number counts as not valid for that sample: it must not get into
+    the low-pass, which would never recover from it. After either, the next
+    good sample is taken as it is (no blend with older ones).
     """
 
     def __init__(self):
@@ -399,7 +497,7 @@ class MascotPose:
         self._t = 0.0
 
     def sample(self, now, boost_bar, count, valid=True):
-        if count < 2 or not valid:
+        if count < 2 or not valid or not math.isfinite(boost_bar):
             self._frame, self._boost = 0, None
             return 0
         if self._boost is None or MASCOT_POSE_SMOOTH_S <= 0:
@@ -408,7 +506,8 @@ class MascotPose:
             dt = max(0.0, now - self._t)
             self._boost += (boost_bar - self._boost) * (
                 1.0 - math.exp(-dt / MASCOT_POSE_SMOOTH_S))
-            if abs(boost_bar - self._boost) < MASCOT_POSE_SETTLED_BAR:
+            if (not math.isfinite(self._boost)   # (1e308-size values overflow)
+                    or abs(boost_bar - self._boost) < MASCOT_POSE_SETTLED_BAR):
                 self._boost = boost_bar      # (a low-pass never quite arrives)
         self._t = now
         last = count - 1

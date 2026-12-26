@@ -36,11 +36,13 @@ from decisions import (EXIT_GAME, LAYOUT_NAMES, NO_CAN_DEMO_DELAY,
                        alert_banner, channel_levels,
                        INTRO_PAUSE_MS, INTRO_SWEEP_MS, INTRO_GAUGE_HOLD_MS,
                        INTRO_DIAL_HOLD_MS, INTRO_RETURN_MS, MEDIA_ART_ICON,
+                       MASCOT_REST_HURRY,
                        PILLS, BulbCheck, MascotGate, MascotMood, MascotPose,
                        MediaToast, PeakTracker,
                        THRESHOLDS, acc_active, can_stale,
                        clock_text, compute_pills, demo_allowed,
-                       gamepad_present, gps_banner, lambda_state, mascot_alert,
+                       gamepad_present, gps_banner, lambda_state, map_fresh,
+                       mascot_alert,
                        startup_index, wifi_connected)
 from map_geometry import StreetNamer
 from model import SensorState
@@ -191,7 +193,8 @@ class SensorBridge(QObject):
     alert_text = Property(str, lambda s: s._alert_text,
                           notify=alert_textChanged)
     # mascot layout: the character's expression (decisions.MascotMood —
-    # "neutral" off boost / "happy" on boost / "alert" under a blinking pill)
+    # "neutral" off boost / "happy" on boost / "alert" under a red blinking
+    # pill)
     mascot_moodChanged = Signal()
     mascot_mood = Property(str, lambda s: s._mascot_mood,
                            notify=mascot_moodChanged)
@@ -226,10 +229,15 @@ class SensorBridge(QObject):
     # owner-supplied character artwork (mascot_art.py; resolved once at
     # startup — restart the app after changing the files): one still per
     # mood ("" = none), and the animated clip's cut frames, which QML loads
-    # as image://mascot/<n> (count 0 = no clip)
+    # as image://mascot/<n> (count 0 = no clip). The clip's map also carries
+    # how it is played: its own frame rate, and how much faster the walk
+    # back to the rest pose runs when it has to rest at once
+    # (decisions.MASCOT_REST_HURRY).
     mascot_art = Property('QVariantMap', lambda s: dict(s._art.stills),
                           constant=True)
-    mascot_clip = Property('QVariantMap', lambda s: dict(s._art.clip),
+    mascot_clip = Property('QVariantMap',
+                           lambda s: dict(s._art.clip,
+                                          rest_hurry=MASCOT_REST_HURRY),
                            constant=True)
 
     active_layout = Property(int, lambda s: s._active_layout,
@@ -391,15 +399,24 @@ class SensorBridge(QObject):
             self._levels = channel_levels(state)
             self._alert_level, self._alert_text = alert_banner(
                 state, self._levels)
-            # the demo keeps the tell-tale row dark (see _set_pills), so it
-            # never alerts the mascot either; real data reuses the row's
-            # own verdicts. The pose rests for as long as the mood says
-            # "alert" (the mood debounces it), so the two always agree.
-            fresh = self._mascot_gate.sample(now, not self._can_stale)
+            # The mascot reacts to the boost only while that reading is
+            # real: the demo feeding it this very tick, or a MAP frame from
+            # the ECU recent enough (a live bus is not enough: the EGT-4
+            # module and the fuel sender keep it alive on their own).
+            # Its alert is the tell-tale row's own verdict and needs no
+            # boost: it shows whenever the row does, so the two cannot
+            # disagree (in a CAN dropout the row's engine tell-tales are
+            # dark, and the character rests at neutral). The demo keeps
+            # the row dark (see _set_pills), so it never alerts the mascot
+            # either. The pose rests for as long as the mood says "alert"
+            # (the mood debounces it), so those two always agree as well.
+            usable = demo_t is not None or (
+                not self._can_stale and map_fresh(state))
+            fresh = self._mascot_gate.sample(now, usable)
             self._mascot_mood = self._mascot.sample(
                 now, state.map,
                 alert=demo_t is None and mascot_alert(self._pill_active),
-                valid=fresh)
+                valid=not self._can_stale, boost_valid=fresh)
             self._mascot_frame = self._pose.sample(
                 now, state.map, len(self._art.frames),
                 valid=fresh and self._mascot_mood != "alert")

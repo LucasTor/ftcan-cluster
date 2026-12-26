@@ -103,6 +103,7 @@ class SensorState:
     def __post_init__(self):
         self._lock = Lock()
         self._last_can = 0.0  # monotonic time of the last CAN frame (0 = never)
+        self._last_map = 0.0  # ...and of the last one that carried MAP (boost)
         self._last_bt = 0.0   # monotonic time a real phone was last seen connected
 
     def update(self, values):
@@ -111,14 +112,18 @@ class SensorState:
         Unknown keys are ignored. The CAN parser's ``lambda`` key is mapped to
         ``lambda_afr`` since ``lambda`` is a reserved word. The whole merge is
         applied under a lock so the dashboard never reads a half-updated frame.
-        Also stamps the CAN-activity clock (see ``since_can``).
+        Also stamps the CAN-activity clock (see ``since_can``) and, when the
+        mapping carries ``map``, the boost reading's own clock (``since_map``).
         """
         with self._lock:
             for key, value in values.items():
                 attr = _KEY_ALIASES.get(key, key)
                 if attr in _SCALAR_FIELDS:
                     setattr(self, attr, value)
-        self._last_can = time.monotonic()
+        now = time.monotonic()
+        if "map" in values:
+            self._last_map = now
+        self._last_can = now
 
     def can_seen(self):
         """True once any CAN frame has arrived this boot."""
@@ -129,6 +134,15 @@ class SensorState:
         if not self._last_can:
             return float("inf")
         return time.monotonic() - self._last_can
+
+    def since_map(self):
+        """Seconds since the last CAN frame that carried MAP (``inf`` if none
+        yet). Not the same as ``since_can``: the EGT-4 module and the fuel
+        sender broadcast on their own, so the bus can be alive while the
+        boost reading is old (see decisions.map_fresh)."""
+        if not self._last_map:
+            return float("inf")
+        return time.monotonic() - self._last_map
 
     def stamp_bt(self):
         """Mark that a real phone is connected right now (bt_media_helper);
