@@ -356,7 +356,7 @@ deploy.
   Longer clips never REST on their first frames (frame 1 for 31–45 frames, 1–2 for
   46–60, 1–3 for 61–72; QML still walks through them). Tested: ±0.02 bar of ripple
   never makes it step back and forth, at 141 held pressures and 8 ripple shapes, for
-  30/48/72-frame clips; a 1.5 bar/s spool has the last frame up 0.07 s after crossing
+  30/48/72-frame clips; a 1.5 bar/s spool has the last frame up about 0.10 s after crossing
   0.75. A boost that is not a finite number counts as "no reading" for that sample and
   never gets into the low-pass. Alert, CAN dropout or no boost reading (see the gate
   below) → frame 0 in that tick. QML walks its `pos` to the wanted frame at no more than
