@@ -31,7 +31,7 @@ from PySide6.QtQml import qmlRegisterType
 from PySide6.QtQuick import QQuickView
 
 import dial_spec
-from decisions import (EXIT_GAME, LAYOUT_NAMES, NO_CAN_DEMO_DELAY,
+from decisions import (GPS_ACC_SHOW_M, EXIT_GAME, LAYOUT_NAMES, NO_CAN_DEMO_DELAY,
                        RENDER_START_DELAY, LEVEL_KEYS, LEVEL_OK,
                        alert_banner, channel_levels,
                        INTRO_PAUSE_MS, INTRO_SWEEP_MS, INTRO_GAUGE_HOLD_MS,
@@ -41,10 +41,10 @@ from decisions import (EXIT_GAME, LAYOUT_NAMES, NO_CAN_DEMO_DELAY,
                        MediaToast, PeakTracker,
                        THRESHOLDS, acc_active, can_stale,
                        clock_text, compute_pills, demo_allowed,
-                       gamepad_present, gps_banner, lambda_state, map_fresh,
+                       cross_text, gamepad_present, gps_banner, lambda_state, map_fresh,
                        mascot_alert,
                        startup_index, wifi_connected)
-from map_geometry import StreetNamer
+from map_geometry import Navigator, RoadMap
 from model import SensorState
 from demo import DemoFeed
 from gesture import FlashHold
@@ -59,7 +59,6 @@ ACC_FORCE = os.environ.get('ACC', '').lower() == 'true'
 
 WIFI_POLL_MS = 3000
 TICK_MS = 33            # ~30 Hz, matching the Kivy render loop
-STREET_EVERY = 15       # street-name lookup every N ticks (~2 Hz is plenty)
 PAD_EVERY = 30          # gamepad-presence poll every N ticks (~1 Hz)
 
 # QML-side intro sweep timing (ms), from the shared spec
@@ -75,7 +74,7 @@ _SENSOR_FLOATS = (
     "rpm", "map", "tps", "air_temp", "engine_temp", "oil_temp",
     "oil_pressure_bar", "fuel_pressure_bar", "lambda_afr", "battery",
     "fuel_level", "ethanol", "ignition_deg", "egt1", "egt2", "egt3", "egt4",
-    "lat", "lon", "heading_deg", "wheel_speed_fl_kmh",
+    "wheel_speed_fl_kmh",
 )
 # CAN-fed mirrors: shown at their defaults while CAN is stale (see
 # decisions.can_stale) so a dropout never leaves a frozen rpm on screen
@@ -170,6 +169,16 @@ class SensorBridge(QObject):
     clock_text = Property(str, lambda s: s._clock_text,
                           notify=clock_textChanged)
     # map-layout GPS status banner ("" = fix good, hidden)
+    # next cross street ahead on the road being driven, and how far
+    cross_nameChanged = Signal()
+    cross_name = Property(str, lambda s: s._cross_name,
+                          notify=cross_nameChanged)
+    cross_distChanged = Signal()
+    cross_dist = Property(str, lambda s: s._cross_dist,
+                          notify=cross_distChanged)
+    # GPS uncertainty in metres, 0 while it is good (decisions.GPS_ACC_SHOW_M)
+    gps_accChanged = Signal()
+    gps_acc = Property(float, lambda s: s._gps_acc, notify=gps_accChanged)
     gps_bannerChanged = Signal()
     gps_banner = Property(str, lambda s: s._gps_banner,
                           notify=gps_bannerChanged)
@@ -282,9 +291,15 @@ class SensorBridge(QObject):
         self._media_pos = 0.0
         self._pad_tick = 0
         self._peaks = PeakTracker()
-        self._streets = StreetNamer()
+        # the map's motion model (map_item reads .nav every frame); fed one
+        # GPS fix at a time from tick()
+        self.nav = Navigator(RoadMap())
+        self._fix_seq = 0
+        self._fix_pos = (0.0, 0.0)
         self._street_name = ""
-        self._street_tick = 0
+        self._cross_name = ""
+        self._cross_dist = ""
+        self._gps_acc = 0.0
         self._clock_text = ""
         self._gps_banner = ""
         self._lambda_state = ""
@@ -388,10 +403,7 @@ class SensorBridge(QObject):
                                          state.bt_device, state.track_title,
                                          state.track_artist)
             self._peaks.update(state, demo_t is not None)
-            self._street_tick += 1
-            if self._street_tick >= STREET_EVERY:
-                self._street_tick = 0
-                self._street_name = self._streets.sample(state.lat, state.lon)
+            self._feed_nav(state, now)
             self._clock_text = clock_text(state, now)
             self._gps_banner = gps_banner(state)
             self._lambda_state = lambda_state(state)
@@ -422,6 +434,30 @@ class SensorBridge(QObject):
                 valid=fresh and self._mascot_mood != "alert")
 
         self._emit_changes()
+
+    def _feed_nav(self, state, now):
+        """Hand the navigator each new GPS fix, and mirror what it knows."""
+        nav = self.nav
+        seq = state.gps_fix_seq
+        if state.gps_has_fix:
+            if seq != self._fix_seq:
+                self._fix_seq = seq
+                self._fix_pos = (state.lat, state.lon)
+                nav.fix(state.gps_fix_mono or now, state.lat, state.lon,
+                        state.gps_speed_kmh, state.heading_deg,
+                        state.gps_acc_m)
+            elif (state.lat, state.lon) != self._fix_pos:
+                # a position written without the fix counter (bench
+                # harnesses that set the fields directly)
+                self._fix_pos = (state.lat, state.lon)
+                nav.fix(now, state.lat, state.lon, state.gps_speed_kmh,
+                        state.heading_deg, state.gps_acc_m)
+        self._street_name = nav.street
+        name, dist = nav.cross
+        self._cross_name = name
+        self._cross_dist = cross_text(name, dist)
+        acc = state.gps_acc_m if state.gps_has_fix else 0.0
+        self._gps_acc = float(round(acc)) if acc >= GPS_ACC_SHOW_M else 0.0
 
     def _emit_changes(self):
         """Fire the change signal of every property whose value moved."""
@@ -462,6 +498,9 @@ class SensorBridge(QObject):
                         ("toast_line1", self._toast_line1),
                         ("toast_line2", self._toast_line2),
                         ("street_name", self._street_name),
+                        ("cross_name", self._cross_name),
+                        ("cross_dist", self._cross_dist),
+                        ("gps_acc", self._gps_acc),
                         ("clock_text", self._clock_text),
                         ("gps_banner", self._gps_banner),
                         ("peak_rpm", self._peaks.rpm),

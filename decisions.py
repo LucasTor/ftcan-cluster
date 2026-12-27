@@ -185,8 +185,24 @@ def gps_banner(state):
     if not state.gps_present:
         return "NO GPS MODULE"
     if not state.gps_has_fix:
-        return "WAITING FOR GPS FIX"
+        # a fix was had this session and is gone (a tunnel, tall trees): the
+        # map is standing at the last known place, not waiting for its first
+        return "GPS SIGNAL LOST" if state.gps_fix_seq else "WAITING FOR GPS FIX"
     return ""
+
+
+# Uncertainty (m) above which the map draws its accuracy halo and the HUD
+# says "GPS ±N m": below it the marker is as good as on the spot.
+GPS_ACC_SHOW_M = 10.0
+
+
+def cross_text(name, dist_m):
+    """'180 m' style distance to the next cross street ('' = none)."""
+    if not name:
+        return ""
+    if dist_m >= 1000:
+        return f"{dist_m / 1000:.1f} km"
+    return f"{max(10, int(round(dist_m / 10.0)) * 10)} m"
 
 
 # --- layouts ---

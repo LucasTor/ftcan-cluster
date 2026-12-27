@@ -66,15 +66,21 @@ class SensorState:
     egt2: float = 0.0
     egt3: float = 0.0
     egt4: float = 0.0
-    # GPS position (USB GPS module — the VK-162 u-blox 7 dongle; no mock:
+    # GPS position (serial NMEA module, see gps_helper; no mock:
     # without a module/fix the fields hold their defaults and the map layout
     # shows a status banner from the two flags below)
-    gps_present: bool = False    # the USB module is plugged in
+    gps_present: bool = False    # a module is plugged in and talking
     gps_has_fix: bool = False    # last RMC was A-status (valid position)
     lat: float = 0.0             # WGS84 decimal degrees (0 = no fix yet)
     lon: float = 0.0
     heading_deg: float = 0.0     # course over ground, ° clockwise from true north
     gps_speed_kmh: float = 0.0   # ground speed from GPS
+    gps_fix_seq: int = 0         # counts valid fixes (written last: a new value
+                                 # means the fields above are that fix)
+    gps_fix_mono: float = 0.0    # time.monotonic() when that fix was received
+    gps_acc_m: float = 0.0       # horizontal uncertainty, ~1 sigma (0 = unknown)
+    gps_sats: int = 0            # satellites used (GGA)
+    gps_rate_hz: float = 0.0     # fixes per second actually received (0 = none)
     gps_time_utc: float = 0.0    # UTC epoch seconds from the last RMC (0 = none;
     gps_time_mono: float = 0.0   # the Pi has no RTC — GPS is the only time source)
                                  # + time.monotonic() at reception, to extrapolate
