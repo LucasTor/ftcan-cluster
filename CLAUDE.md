@@ -225,7 +225,7 @@ deploy.
   cached until the view has moved 60 m; long chains are cut to the blocks of 16 points
   near the view) and clips, `ribbon_frame()` works out each ribbon's spine and mitred
   normals ONCE, and each of the 11 passes (2 glow layers × 3 glowing classes + 5 cores)
-  only scales that — one `array('f')` → `memmove` per node. **Tags** are a pool of 9
+  only scales that — one `array('f')` → `memmove` per node. **Street-name tags are OFF by default since 2026-12-27** (owner: not NFS style — its maps name districts and mark places, never streets; the driven road and the next cross street stay in the HUD). `map_geometry.LABEL_KINDS` / env `MAP_LABELS=road,ref,city,town,hood,fuel` picks the kinds; default is everything but `road`. **Tags** are a pool of 9
   `MapLabel` items inside the `MapItem`: Python picks the set every 0.35 s
   (`place_labels`: a road's tag goes where it comes nearest the line ahead of the car;
   a tag keeps its anchor while that stays usable; greedy, no overlaps, HUD areas kept

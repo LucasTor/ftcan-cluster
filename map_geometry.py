@@ -691,6 +691,11 @@ class Navigator:
 # stays in the label area, so names do not hop about as the map turns.
 
 LABEL_MAX = 9
+# which kinds of tag are shown. Street names are the phone-map habit, not
+# the NFS one (its maps name districts and mark places, never streets): the
+# road being driven and the next cross street are in the HUD either way.
+LABEL_KINDS = frozenset(os.environ.get(
+    "MAP_LABELS", "ref,city,town,hood,fuel").split(","))
 LABEL_AREA = (150.0, 250.0, WINDOW_WIDTH - 150.0, 660.0)    # item px (y down)
 LABEL_KEEPOUT = (             # item-px rectangles the HUD owns
     (0.0, 430.0, 470.0, 720.0),                             # speed
@@ -745,7 +750,8 @@ def place_labels(roads, vis, pose, prev, skip_name=""):
     for p in roads.places:
         r = PLACE_R.get(p["k"], 0.0) / zoom
         pe, pn = p["p"]
-        if abs(pe - e) < r and abs(pn - n) < r and p["n"]:
+        if abs(pe - e) < r and abs(pn - n) < r and p["n"] \
+                and p["k"] in LABEL_KINDS:
             pri = {"city": 0, "town": 1, "fuel": 2, "hood": 5}[p["k"]]
             cands.append((pri, "p:" + p["k"] + p["n"], p["n"], p["k"],
                           [(0.0, pe, pn)]))
@@ -758,6 +764,8 @@ def place_labels(roads, vis, pose, prev, skip_name=""):
         ref = roads.ref(i)
         text = ref if (ref and cls == 0) else roads.label(i)
         if not text or text == skip_name:
+            continue
+        if ("ref" if text == ref else "road") not in LABEL_KINDS:
             continue
         slot = by_name.setdefault(text, [cls, "ref" if text == ref else "road", []])
         slot[0] = min(slot[0], cls)
