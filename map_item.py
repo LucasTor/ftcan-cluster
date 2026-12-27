@@ -67,7 +67,10 @@ class MapItem(QQuickItem):
         self._source = None
         self._nav = None
         self._roads = None
-        self._ground = GroundData()
+        self._ground = None         # opened at the first paint: the map is
+                                    # not the boot layout, and reading the
+                                    # file's table has no place before the
+                                    # first frame
         self._pose = Pose()
         self._shown = None          # (e, n, hdg, zoom) last sent to the GPU
         self._frames = [[], [], [], [], []]   # ribbon spines per class
@@ -327,6 +330,8 @@ class MapItem(QQuickItem):
         """Keep the ground cells around the view loaded, and point the one
         matrix they all hang under at the current pose."""
         ground = self._ground
+        if ground is None:
+            ground = self._ground = GroundData()
         if ground.layers:
             h = math.radians(pose.hdg)
             ahead = VIEW_AHEAD / pose.zoom
