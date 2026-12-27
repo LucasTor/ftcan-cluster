@@ -271,6 +271,36 @@ def bake_roads(cache, radius):
     return roads
 
 
+# Overture "basic_category" -> the marker kind on the map. The categories are
+# loose (a speech therapist is filed under "hospital", a wine shop under
+# "food_and_beverage_store"), so two of them also go by the name.
+POI_CATEGORY = {
+    "gas_station": "fuel", "fueling_station": "fuel",
+    "automotive_service": "repair",
+    "restaurant": "food", "casual_eatery": "food",
+    "fast_food_restaurant": "food",
+    "pharmacy_and_drug_store": "pharm",
+    "parking": "park",
+}
+POI_BY_NAME = {
+    "hospital": ("hosp", ("hospital", "pronto", "upa ")),
+    "emergency_department": ("hosp", ("",)),
+    "food_and_beverage_store": ("market", ("mercado", "atacad", "mercearia")),
+    "market": ("market", ("",)),
+}
+POI_MERGE_M = {"fuel": 60, "hosp": 150, "repair": 40, "food": 40,
+               "market": 40, "pharm": 40, "park": 40}
+
+
+def poi_kind(category, name):
+    kind = POI_CATEGORY.get(category)
+    if kind:
+        return kind
+    kind, words = POI_BY_NAME.get(category, (None, ()))
+    low = name.lower() + " "
+    return kind if any(w in low for w in words) else None
+
+
 def bake_places(cache, radius):
     import shapely
 
@@ -294,21 +324,25 @@ def bake_places(cache, radius):
         big = (x.get("population") or 0) >= 5000
         out.append({"k": "city" if kind == "town" and big else kind,
                     "n": name, "p": [round(e, 1), round(n, 1)]})
-    fuel = []
+    seen_poi = defaultdict(list)
     for x in rows(cache, "place"):
-        if x.get("basic_category") not in ("gas_station", "fueling_station"):
-            continue
         if (x.get("confidence") or 0) < 0.75:
+            continue
+        name = ((x["names"] or {}).get("primary") or "").strip()
+        kind = poi_kind(x.get("basic_category"), name)
+        if not kind:
             continue
         g = shapely.from_wkb(x["geometry"])
         e, n = to_en(g.x, g.y)
         if abs(e) > radius or abs(n) > radius:
             continue
-        if any(math.hypot(e - a, n - b) < 60 for a, b in fuel):
-            continue                    # the same station listed twice
-        fuel.append((e, n))
-        name = ((x["names"] or {}).get("primary") or "").strip()
-        out.append({"k": "fuel", "n": name, "p": [round(e, 1), round(n, 1)]})
+        # the same place listed twice (and, for the unnamed-on-screen kinds,
+        # two of a kind next door: one marker says it)
+        if any(math.hypot(e - a, n - b) < POI_MERGE_M[kind]
+               for a, b in seen_poi[kind]):
+            continue
+        seen_poi[kind].append((e, n))
+        out.append({"k": kind, "n": name, "p": [round(e, 1), round(n, 1)]})
     return out
 
 

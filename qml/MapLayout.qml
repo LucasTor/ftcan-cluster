@@ -16,7 +16,7 @@ Item {
         dim: Theme.dim
         // the street / place tags: a pool the item fills and moves itself
         Repeater {
-            model: 9
+            model: 17     // map_geometry.LABEL_POOL
             MapLabel {}
         }
     }

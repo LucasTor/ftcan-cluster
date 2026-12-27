@@ -176,6 +176,7 @@ class RoadMap:
         self.origin = tuple(header["origin"])
         self.names = header["names"]
         self.places = header.get("places", [])
+        self._place_cells = None
         self.route = header.get("route", [])
         self.count = header["n_roads"]
         cols = list(zip(*struct.iter_unpack("<BBHIii", meta)))
@@ -251,6 +252,22 @@ class RoadMap:
         bb = self._bbox
         return sorted(i for i in seen
                       if _bbox_dist2(bb[4 * i:4 * i + 4], e, n) <= r2)
+
+    def places_near(self, e, n, r):
+        """The places in the cells within ``r`` metres of (e, n) — a
+        superset; the caller checks its own distances."""
+        cells = self._place_cells
+        if cells is None:
+            cells = self._place_cells = {}
+            for p in self.places:
+                cells.setdefault((int(p["p"][0] // PLACE_CELL),
+                                  int(p["p"][1] // PLACE_CELL)), []).append(p)
+        out = []
+        for cx in range(int((e - r) // PLACE_CELL), int((e + r) // PLACE_CELL) + 1):
+            for cy in range(int((n - r) // PLACE_CELL),
+                            int((n + r) // PLACE_CELL) + 1):
+                out.extend(cells.get((cx, cy), ()))
+        return out
 
     def roads_at(self, pt):
         """Indices of the roads that have a vertex exactly at ``pt`` (roads
@@ -695,7 +712,15 @@ LABEL_MAX = 9
 # the NFS one (its maps name districts and mark places, never streets): the
 # road being driven and the next cross street are in the HUD either way.
 LABEL_KINDS = frozenset(os.environ.get(
-    "MAP_LABELS", "ref,city,town,hood,fuel").split(","))
+    "MAP_LABELS",
+    "ref,city,town,hood,fuel,hosp,repair,food,market,pharm,park").split(","))
+# markers: places shown as a round icon badge without a name (a name for
+# every restaurant of a town centre would bury the map). Nearest first, at
+# most ICON_MAX, on top of the LABEL_MAX named tags.
+ICON_KINDS = frozenset(("repair", "food", "market", "pharm", "park"))
+ICON_MAX = 8
+ICON_PX = 34.0
+LABEL_POOL = LABEL_MAX + ICON_MAX      # MapLayout.qml makes this many
 LABEL_AREA = (150.0, 250.0, WINDOW_WIDTH - 150.0, 660.0)    # item px (y down)
 LABEL_KEEPOUT = (             # item-px rectangles the HUD owns
     (0.0, 430.0, 470.0, 720.0),                             # speed
@@ -704,7 +729,11 @@ LABEL_KEEPOUT = (             # item-px rectangles the HUD owns
 )
 LABEL_CHAR_PX = 10.5    # rough width per character of a tag at scale 1
 LABEL_H_PX = 30.0
-PLACE_R = {"city": 2500.0, "town": 1500.0, "hood": 700.0, "fuel": 450.0}
+PLACE_R = {"city": 2500.0, "town": 1500.0, "hood": 700.0, "fuel": 450.0,
+           "hosp": 600.0, "repair": 300.0, "food": 300.0, "market": 300.0,
+           "pharm": 300.0, "park": 300.0}
+PLACE_PRI = {"city": 0, "town": 1, "fuel": 2, "hosp": 2, "hood": 5}
+PLACE_CELL = 500.0
 
 
 def label_scale(d):
@@ -714,7 +743,11 @@ def label_scale(d):
 
 
 def _label_rect(sx, sy, text, kind, scale):
-    w = (len(text) * LABEL_CHAR_PX + (56.0 if kind == "fuel" else 26.0)) * scale
+    if kind in ICON_KINDS:
+        w = h = ICON_PX * scale
+        return (sx - w / 2, sy - h / 2, sx + w / 2, sy + h / 2)
+    w = (len(text) * LABEL_CHAR_PX
+         + (56.0 if kind in ("fuel", "hosp") else 26.0)) * scale
     h = LABEL_H_PX * scale
     return (sx - w / 2, sy - h / 2, sx + w / 2, sy + h / 2)
 
@@ -739,7 +772,7 @@ def place_labels(roads, vis, pose, prev, skip_name=""):
     ``vis`` is ``RoadMap.visible()``'s second result, ``prev`` the previous
     result (anchors are kept while they stay usable). Returns
     ``[{key, text, kind, e, n}]`` — ``kind`` is "road", "ref" (a route
-    number), "city"/"town"/"hood" or "fuel"; ``e, n`` is the anchor in
+    number), "city"/"town"/"hood", "fuel"/"hosp" or one of ICON_KINDS; ``e, n`` is the anchor in
     world metres."""
     e, n, zoom = pose.e, pose.n, pose.zoom
     h = math.radians(pose.hdg)
@@ -747,13 +780,18 @@ def place_labels(roads, vis, pose, prev, skip_name=""):
     x0, y0, x1, y1 = LABEL_AREA
     cands = []          # (priority, key, text, kind, [(score, e, n)])
 
-    for p in roads.places:
-        r = PLACE_R.get(p["k"], 0.0) / zoom
+    for p in roads.places_near(e, n, 2500.0 / zoom):
+        kind = p["k"]
+        r = PLACE_R.get(kind, 0.0) / zoom
         pe, pn = p["p"]
-        if abs(pe - e) < r and abs(pn - n) < r and p["n"] \
-                and p["k"] in LABEL_KINDS:
-            pri = {"city": 0, "town": 1, "fuel": 2, "hood": 5}[p["k"]]
-            cands.append((pri, "p:" + p["k"] + p["n"], p["n"], p["k"],
+        if abs(pe - e) >= r or abs(pn - n) >= r or kind not in LABEL_KINDS:
+            continue
+        if kind in ICON_KINDS:
+            # nearest first; the place is its own key (names repeat)
+            cands.append((6, "i:%s:%.0f:%.0f" % (kind, pe, pn), "", kind,
+                          [(math.hypot(pe - e, pn - n), pe, pn)]))
+        elif p["n"]:
+            cands.append((PLACE_PRI[kind], "p:" + kind + p["n"], p["n"], kind,
                           [(0.0, pe, pn)]))
 
     by_name = {}
@@ -791,9 +829,11 @@ def place_labels(roads, vis, pose, prev, skip_name=""):
     # labels already up go first (stability), then by importance
     cands.sort(key=lambda c: (c[1] not in keep, c[0], c[4][0][0]))
     out, rects = [], list(LABEL_KEEPOUT)
+    named = icons = 0
     for _pri, key, text, kind, spots in cands:
-        if len(out) >= LABEL_MAX:
-            break
+        is_icon = kind in ICON_KINDS
+        if (icons >= ICON_MAX) if is_icon else (named >= LABEL_MAX):
+            continue
         old = keep.get(key)
         tries = ([(0.0, old["e"], old["n"])] if old else []) + spots
         for _score, pe, pn in tries:
@@ -811,6 +851,10 @@ def place_labels(roads, vis, pose, prev, skip_name=""):
             rects.append(rect)
             out.append({"key": key, "text": text, "kind": kind,
                         "e": pe, "n": pn})
+            if is_icon:
+                icons += 1
+            else:
+                named += 1
             break
     return out
 
