@@ -86,7 +86,7 @@ rolling back to Kivy would mean checking out a pre-removal commit and deploying 
   animation restarts — Qt runs two animation ticks before the queued call: do the work
   once per tick number, or the clip gets the same picture twice); per tick: advance the clock 16 ms, `state.update({...})`
   from a scripted drive (plus the GPS fields written directly, a position walked along
-  `map_data.json`'s `route`), `view.grabWindow()` → `Format_RGB888` → raw frames into
+  `RoadMap().route`, plus `gps_fix_mono` and `gps_fix_seq += 1` per fix), `view.grabWindow()` → `Format_RGB888` → raw frames into
   `ffmpeg -f rawvideo -pix_fmt rgb24 -framerate 60 … libx264 -pix_fmt yuv420p` (bt709
   tags, `+faststart`). Declared 60 fps for 16 ms steps = plays 4 % slow, which nobody
   sees; a 62.5 fps file would judder on 60 Hz screens. A static apt ffmpeg is enough.
@@ -149,24 +149,137 @@ deploy.
   lists the same DataID as a PowerFT ECU measure, which the gate drops. `log_realtime()` prints
   each measure's sender ProductID for discovery.
 
-## The map layout (`map`, fifth in the carousel)
+## The map layout (`map`, fifth in the carousel — rebuilt 2026-12-27, NOT yet deployed)
 
-- **NFS-style perspective street map** of São Marcos - RS at the car's GPS position:
-  heading-up, car chevron fixed near the bottom, glowing tapered road ribbons (triangle
-  strips — plain lines can't taper, and band approximations show visible steps). Pieces:
-  `map_geometry.py` (shared pipeline) + `map_item.py` (scene-graph renderer) +
-  `qml/MapLayout.qml` (fog/marker/HUD), `gps_helper.py` (position feed), `map_data.json`
-  (baked offline road data — the Pi has no internet). A satellite ground-texture layer
-  (`ground_fx.py` + `map_texture.jpg`) was built and then removed at the owner's request
-  (didn't like it); it's in this repo's session history if ever wanted again.
-- **Position source:** `gps_helper.read_gps` thread, parsing checksum-validated `RMC`
-  sentences from the USB module. **There is NO mock position (removed 2026-08-13, owner's
+- **NFS-style perspective street map** at the car's GPS position (owner, 2026-12-27:
+  "the whole idea was always Need for Speed style" — phone map apps are the bar for
+  behaviour and smoothness, never for the look): heading-up, car chevron fixed near the
+  bottom, glowing tapered road ribbons over a night-city ground. **Coverage: 100 × 100 km
+  around São Marcos** (±50 km — Caxias do Sul, Farroupilha, Bento Gonçalves, Flores da
+  Cunha, Gramado/Canela are inside; owner's call, he drives to Caxias). Pieces:
+  `map_geometry.py` (everything that decides: projection, data readers, `Navigator`,
+  label placement), `map_item.py` (scene-graph renderer), `qml/MapLayout.qml`
+  (fog/marker/HUD), `qml/MapLabel.qml` (one street/place tag), `gps_helper.py` (position
+  feed), `map_roads.bin` + `map_ground.bin` (baked offline data — the Pi has no
+  internet), `tools/bake_map.py` (the bake). A satellite ground-texture layer was built
+  and removed long ago at the owner's request (didn't like it).
+- **What is drawn**, bottom to top: ground cells (forest, green areas, water, building
+  footprints + a one-pixel neon outline per building) → roads (2 glow layers + core;
+  5 render classes: highway / main street / street / service / **unpaved street** —
+  sand-coloured and without glow, a fact worth knowing out there) → up to 9 tags
+  (street names; a blue shield for a route number such as BR-116 on highways; town and
+  neighbourhood names as bare spaced capitals; fuel stations with a pump icon) → fog →
+  car marker (+ an uncertainty disc around it while the fix is poor) → HUD: wheel speed
+  bottom-left, **the road being driven** in a chip bottom-centre, **the next cross
+  street and the distance to it** top-centre, a compass with a north needle top-right
+  (+ `GPS ±N m` in amber under it while `gps_acc` ≥ `decisions.GPS_ACC_SHOW_M` 10 m),
+  NowPlaying top-left.
+- **The motion model is `map_geometry.Navigator`** (pure, owned by the bridge as
+  `bridge.nav`; `MapItem.source: sensors` hands it to the item). The bridge's tick gives
+  it each new GPS fix (`SensorState.gps_fix_seq` — written last by the reader; a
+  position written without the counter, as old harnesses do, is taken as a fix "now");
+  `MapItem.frame()`, called by a QML `FrameAnimation` once per display frame while the
+  item is visible, asks it for the pose. What it does:
+  - *An estimate, not the last fix.* The estimate is dead-reckoned on the fix's speed
+    and course (at most `DR_MAX_S` 1.5 s past the last fix) and each fix moves it only
+    part of the way (`TAU_FIX_S` 0.45 s, never faster than 1.2 fix intervals;
+    `TAU_FIX_STOPPED_S` 4 s below `MOVING_KMH` 4): a receiver measures speed and course
+    far better than position, so the fix-to-fix scatter is averaged out without lag.
+    The display then follows the estimate with `TAU_POS_S` / `TAU_HDG_S` and aims
+    `v·tau` ahead to cancel its own lag. All of it is in seconds, not frames (the old
+    per-frame 0.30 factor made the marker trail its position whenever the frame rate
+    dropped).
+  - *Heading is held below 4 km/h* (a GPS course at standstill is noise).
+  - **Soft snap to the road** (owner's spec: "not too strong, so when I enter a field
+    it unsticks"). Every fix is matched to the nearest road segment it is travelling
+    along (cost = distance + 0.22 m per degree of misalignment, − 5 m for the road
+    already matched, + 3 m for a service alley; more than `SNAP_MAX_ANGLE` 50° across
+    a road = not on it). The pull is 1 within `SNAP_FULL_M` 7 m of the road and falls
+    linearly to 0 at `SNAP_OFF_M` 20 m (both widened by 0.4 × the fix's uncertainty,
+    at most 8 m), and what is shown moves to the asked pull with `TAU_SNAP_S` 0.45 s —
+    so leaving the road peels the marker off, nothing pops. While pulled, the shown
+    heading leans to the road's bearing by the same weight.
+  - *Speed zoom:* scale 1.0 up to 45 km/h → 0.58 at 110 km/h (`ZOOM_*`, 2 s time
+    constant). Zoom scales the world about the car before the projection, so road
+    widths, tags and the HUD keep their pixel sizes.
+  - *Street name* = the matched road's name (its route number when it has no name),
+    after it has held for `NAME_HOLD_S` 0.4 s; blank off the roads. *Next cross street*
+    = the first differently-named street (class ≤ 2) met walking on along the matched
+    road, across the joints between chains of the same street, up to 600 m
+    (`roads_at()`: roads share their junction vertices exactly — the bake never
+    simplifies a junction away).
+  Measured with simulated drives (scratchpad `t_nav.py`, 1 m of position noise): shown
+  position within 1.2 m of the truth at 10 Hz, 1.9 m at 5 Hz, 2.3 m at 1 Hz, at
+  29/50/101 km/h; per-frame step never above 1.6× the true one at 10 Hz; 3 m of noise
+  shows as 0.9 m on a road; leaving a road sideways at 4 m/s: fully free 24 m out.
+- **Rendering.** The projection is a plane homography, so it is also ONE 4×4 matrix
+  (`map_geometry.ground_matrix`, checked against `project()` to half a pixel). The
+  **ground is drawn by the GPU through that matrix**: static indexed triangles per 500 m
+  cell under a `QSGTransformNode` — Python sets one matrix per frame and touches no
+  ground vertex. Cells within `GROUND_R` 1150 m (÷ zoom) of the view centre are read
+  from the file and uploaded, at most `CELLS_PER_FRAME` 2 per frame, and dropped a cell
+  further out; the cells hang under a local anchor that is re-centred every 4 km, so
+  float32 never sees coordinates of tens of km. Points behind the camera get w ≤ 0 and
+  the GPU clips them. **Roads stay on the CPU** (their width is in screen pixels and
+  must not change with zoom): per frame `RoadMap.visible()` culls (the index query is
+  cached until the view has moved 60 m; long chains are cut to the blocks of 16 points
+  near the view) and clips, `ribbon_frame()` works out each ribbon's spine and mitred
+  normals ONCE, and each of the 11 passes (2 glow layers × 3 glowing classes + 5 cores)
+  only scales that — one `array('f')` → `memmove` per node. **Tags** are a pool of 9
+  `MapLabel` items inside the `MapItem`: Python picks the set every 0.35 s
+  (`place_labels`: a road's tag goes where it comes nearest the line ahead of the car;
+  a tag keeps its anchor while that stays usable; greedy, no overlaps, HUD areas kept
+  clear) and moves them every frame with plain `setX/setY/setScale`.
+- **Frame rate:** the map now moves at the display rate (it used to repaint only on
+  the 30 Hz bridge tick). A frame in which the pose did not change repaints nothing: 0
+  repaints/s stopped, 0 while the layout is hidden (the FrameAnimation is gated on
+  `map.visible`; verified with a paint counter through a full layout lap), ~60/s
+  moving. Cost per frame on the x86 box (pose + culling + strips), measured: 1.0 ms in
+  São Marcos centre, 0.6 ms in Caxias centre, 1.4 ms in Caxias zoomed out, 0.1 ms in
+  the country — the old roads-only map cost 0.7 ms there against ~2 ms on the Pi, so
+  expect roughly 3× on the Pi. **Safety net:** the journal's
+  `[map] redraw avg X.Xms over 600 frames, N ground cells` now covers the whole
+  per-frame cost, and above `SLOW_MS` 8 ms the item draws every other frame (and says
+  so in that line) until it is back under 60 % of that.
+- **Position source:** `gps_helper.read_gps` thread, parsing checksum-validated NMEA
+  (`RMC` from any talker — `$GP`/`$GN`; `GGA` for satellites and HDOP; `GST` /
+  `PQTMEPE` when sent) from a serial module. **The owner is moving to a Quectel
+  LC29H(AA)** (dual-band L1+L5; said 2026-12-27, not yet on the car). What was done for
+  it, none of it tested on the real module: (1) *discovery* — the LC29H is a UART
+  module, so on USB it is whatever bridge chip its carrier board has: every entry of
+  `/dev/serial/by-id` is a candidate (names with quectel/u-blox/gnss/gps first), each
+  validated by actually hearing NMEA; a UART on the GPIO header needs
+  `GPS_DEV=/dev/ttyAMA0` in the launcher. **How the owner will wire it is not known
+  yet — ask.** (2) *baud* — 115200 is tried first (the LC29H's default; the u-blox
+  dongle is USB CDC and answers at any setting), then 9600/38400/4800/460800.
+  (3) *10 Hz* (owner: "it should make 10 Hz as per the spec") — at every open the
+  reader sends `$PAIR050,100*22` and `$PQTMCFGFIXRATE,W,100*69` (which of the two sets
+  the rate depends on the firmware — Quectel forum, thread "Can't set LC29HAA to a 10 Hz
+  fix rate"; both checksums match the ones quoted there), plus `$PAIR062,<n>,0` for GSV,
+  GSA, GLL and VTG: nothing here reads them and the full sentence set does not fit ten
+  times a second at 115200 baud. The u-blox/CASIC/MTK 5 Hz commands are still sent too.
+  **The journal says what the module really does: `[gps] fix rate 10.0 Hz`** (measured
+  from the fixes received; logged at start and when it changes by 20 %), and
+  `[gps] module says $PAIR001,…` shows its replies. **If that line says 1 Hz**: some
+  firmwares apply a new rate only after a save and a restart (`$PQTMSAVEPAR*5A` /
+  `$PAIR513*3D`, said on the same forum) — that writes the module's flash, was not
+  implemented blind, and needs Quectel's protocol spec, which this session could not
+  read (quectel.com and its forum were outside the session's network allowlist; the
+  facts above come from search-result excerpts). The map does not need 10 Hz to look
+  smooth — see `Navigator`. (4) *accuracy* — `SensorState.gps_acc_m` = HDOP × 2.5 m
+  unless GST/PQTMEPE gave it. (5) the port is read in chunks, not `readline()` (a byte
+  per system call at 10 Hz); a module that goes on talking but stops fixing loses its
+  fix after 2 s, a silent port is reopened after 6 s. Banner texts: `NO GPS MODULE`,
+  `WAITING FOR GPS FIX`, and **`GPS SIGNAL LOST`** once a fix has been had this
+  session. Tested with LC29H-style sentences and an end-to-end fake serial port
+  (scratchpad `t_gps.py`, 26 checks). *The paragraphs below are the history of the
+  first module, the VK-162, which the code still serves:* **There is NO mock position (removed 2026-08-13, owner's
   call):** with no module or no fix the map sits still and `qml/MapLayout.qml` shows an
   amber status banner ("NO GPS MODULE" / "WAITING FOR GPS FIX", from `decisions.gps_banner`
   via `SensorState.gps_present`/`gps_has_fix` → bridge `gps_banner` prop); the bench clock
   is blank too (mock used to feed system time). The owner's module is a **VK-162** (u-blox 7,
-  USB CDC, 9600 baud); its exact by-id path is the default (`gps_helper.GPS_DEFAULT_DEV`),
-  with the `/dev/serial/by-id/*u-blox*` glob as fallback — NOT a bare ttyACM number.
+  USB CDC, 9600 baud); its exact by-id path used to be the default (`GPS_DEFAULT_DEV`, gone)
+  — superseded 2026-12-27 by the by-id scan above; still never a bare ttyACM number.
   (Verified on the Pi 2026-07-29: the CANable runs candleLight/gs_usb — `1d50:606f`, no CDC
   serial at all — so there is no tty conflict today, but identity-based discovery stays: it
   is robust to any future device shuffle. `GPS_DEV` env overrides the path explicitly.)
@@ -189,16 +302,45 @@ deploy.
   directly into `SensorState` fields (NOT via `state.update()` — that would stamp the CAN
   clock and kill no-CAN demo detection). The map HUD's speed is `wheel_speed_fl_kmh` (owner:
   wheel speed is the trusted source).
-- **Baked data:** OSM roads (Overpass, clipped to 12.5 km radius = 25x25 km coverage,
-  Douglas-Peucker'd, unnamed <30 m residential stubs demoted to "service" class — they're
-  real half-mapped street entrances). ~1.7k road chunks; a 1 km-cell spatial index in
-  `map_geometry.RoadMap` keeps per-frame culling proportional to local density, not map size. Bake script
-  lives in the session scratchpad; re-baking needs internet on the Mac. Projection origin
-  -28.970008, -51.071114; local metres via equirectangular.
-- **Perf:** every frame restitches all visible ribbons into 10 triangle strips (2 glow
-  layers × 3 glowing classes + 4 core classes; ~2 ms/frame on the Pi). The journal gets
-  `[map] redraw avg X.Xms over 600 frames` every ~20 s — check it after deploying map changes;
-  glow layers are the first knob if the Pi can't hold 30 fps.
+- **Baked data (`tools/bake_map.py`, 2026-12-27):** from **Overture Maps** (a public
+  release on S3 — roads/water/land are OpenStreetMap, ODbL; buildings OSM plus the open
+  Microsoft/Google footprint sets; places CDLA), because Overpass was not reachable from
+  the cloud session and Overture has buildings OSM lacks here. Needs
+  `pip install pyarrow shapely mapbox_earcut` on the bake machine; the download (110 MB
+  for 100 × 100 km, ~1.5 min) is kept in `~/.cache/ftcan-map` (outside the repo:
+  `deploy.sh` rsyncs the whole working folder); the bake itself takes ~70 s. `--radius`
+  is the one knob for coverage. Projection origin −28.970008, −51.071114; local metres
+  via equirectangular.
+  - `map_roads.bin` (4.7 MB): 32,232 road chains / 376k points, 8,544 names, 1,109
+    places (15 cities, 347 localities, 461 neighbourhoods, 286 fuel stations). Segments
+    of the same street are chained end to end at bake time (straightest pair first, at
+    most 60° of deflection) — separate ribbons would overlap at every joint and show a
+    bright blob there; junction vertices survive the Douglas-Peucker pass; unnamed
+    dead-end street stubs under 30 m are demoted to "service". Class 0 = trunk/primary,
+    1 = secondary/tertiary, 2 = residential/unclassified/living street, 3 =
+    service/track; a flag marks unpaved. The header also carries `route`, the 683-point
+    demo drive kept for harnesses (`RoadMap().route`).
+  - `map_ground.bin` (42.6 MB): 499,765 buildings, forest, green areas, water (rivers
+    and streams are buffered lines) — 1.6 M triangles in 500 m cells, 16-bit indices,
+    plus the buildings' outline index pairs. Buildings are never cut at a cell edge
+    (their outline is drawn); everything else is clipped to its cell.
+  - Both are read by area: loading is a few bulk reads (18 ms + 21 ms on x86), so
+    **file size costs no start-up time** — the old JSONs were parsed whole. A missing
+    file is an empty map / roads only, with one `[map]` line.
+  - `map_data.json`, `map_names.json`, `tools/bake_map_names.py` and
+    `map_geometry.StreetNamer` / `SmoothedPose` are gone (names now come from the road
+    the navigator matched). `tools/pi/prefetch.list` no longer lists the JSONs; the two
+    `.bin` files are deliberately not in it (they are read by area, not at start-up).
+- **Verified headlessly only** (the Linux recipe at the top: stills in São Marcos,
+  Caxias, the country, at night, with a poor fix; a 62 s frame-by-frame video of a
+  drive that ends off-road). **Pending on the Pi:** eyes on the panel; the per-frame
+  cost (`[map] redraw avg` — and whether "every other frame" ever shows up); the GPU
+  with ~75k ground triangles in view in Caxias (nothing for a V3D 7.1, unmeasured);
+  how the one-pixel building outlines look at 1:1 (the renders are at 2× — on the
+  panel they are relatively twice as thick; `OUTLINE_STYLE` alpha is the knob); the
+  first cold read of a ground cell from the SD (10 µs warm here); and the real LC29H.
+  Open for the owner: the unpaved-road colour, and whether tags should be fewer/more
+  (`LABEL_MAX`).
 
 ## The mascot layout (`mascot`, the first in the carousel — written 2026-12-25/26, NOT yet deployed)
 
@@ -559,7 +701,8 @@ power-on → first pixels if it matters; EEPROM has `BOOT_UART=1`, `BOOT_ORDER=0
   bluetooth→bluealsa chain), `poetry run` 1.6 s cold, python→first frame 3.8 s
   cold / 1.3 s warm. The QML disk cache was tested and saves NOTHING (~1.2 s
   warm either way — the warm floor is eglfs/EGL + Qt init). RoadMap/StreetNamer
-  JSON loads are ~30 ms, irrelevant.
+  JSON loads are ~30 ms, irrelevant (since 2026-12-27 the map data is binary, read by
+  area: ~40 ms on x86 for a map 16× the size).
 - **Now (RO overlay boot, 2 boots):** service @4.3–4.6 s, **first frame
   @7.7–7.9 s** (±0.15 s boot-to-boot — never judge a change on one boot).
   Done by `tools/pi/setup_fastboot.sh` (idempotent, run in a `--no-ro`
@@ -828,6 +971,8 @@ was cycled back to stock. Rebuild from these notes:
 
 ## In-flight / TODO
 
+- **(Superseded 2026-12-27 for the street name: it now comes from `Navigator`, see
+  "The map layout"; the clock part below still holds.)**
 - **Street name + GPS clock (2026-08-06, DEPLOYED same day —
   eyes-on-screen pending; real GPS data verified flowing 2026-08-13, and with the
   mock drive removed the clock/street name stay blank until a fix):** map layout shows the current road name bottom-left

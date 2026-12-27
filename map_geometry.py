@@ -1,35 +1,40 @@
-"""Shared geometry pipeline for the perspective street map.
+"""Shared geometry + navigation logic for the perspective street map.
 
-Single source for everything the map renderer (map_item.py, QML scene-graph
-strips) needs: the projection constants, road/glow styling, the baked-road
-spatial index and culling, pose smoothing, depth clipping and the mitred
-tapered-ribbon extrusion. The pipeline works in a y-up design space;
-map_item.py flips to y-down and stitches one strip per colour. Pure Python,
-no UI imports.
+Single source for everything the map renderer (map_item.py) and the bridge
+need: the projection, road/ground styling, the baked data readers
+(``RoadMap``, ``GroundData`` — binary files written by tools/bake_map.py and
+read by area, so their size costs nothing at start-up), the mitred
+tapered-ribbon extrusion, label placement, and ``Navigator`` — the motion
+model that turns GPS fixes into the pose on screen. Pure Python, no UI
+imports.
 
-Geometry pipeline, per frame:
+The projection is a plane homography (a ground plane seen by a tilted
+camera): for a point ``x`` metres to the right of the car and ``d`` metres
+ahead,
 
-  1. smooth the displayed pose toward the GPS pose (exponential approach, so a
-     1-10 Hz GPS feed still pans/rotates smoothly at 30 fps),
-  2. cull roads by precomputed bounding box against a view circle ahead of the
-     car (service alleys only very near by),
-  3. rotate world points into the car frame (heading-up), clip each polyline
-     to the visible forward range,
-  4. project ground metres to screen: ``y = CAR_Y + RISE·d/(d+DEPTH)`` with
-     lateral scale ``PPM·DEPTH/(d+DEPTH)`` — a plane homography, so straight
-     streets stay straight and no subdivision is needed.
+    s  = DEPTH / (d + DEPTH)
+    sx = CX + x * PPM * s
+    sy = CAR_Y + RISE * d / (d + DEPTH)          (y up from the bottom edge)
+
+Straight streets stay straight, so polylines need no subdivision — and being
+a homography it is also one 4x4 matrix (``ground_matrix``), which is how the
+GPU draws the static ground layers without Python touching a vertex.
+
+Zoom (the map pulls back with speed) scales the world about the car before
+the projection, so every constant below stays in "zoom 1" metres/pixels.
 """
 
+import array
 import json
 import math
 import os
+import struct
 
-from theme import WINDOW_WIDTH
+from theme import WINDOW_HEIGHT, WINDOW_WIDTH
 
-MAP_DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                        "map_data.json")
-MAP_NAMES = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                         "map_names.json")
+_HERE = os.path.dirname(os.path.abspath(__file__))
+MAP_ROADS = os.path.join(_HERE, "map_roads.bin")
+MAP_GROUND = os.path.join(_HERE, "map_ground.bin")
 
 # --- projection constants (design space 1920x720, y up) ---
 CX = WINDOW_WIDTH / 2   # car screen anchor x
@@ -43,199 +48,763 @@ D_FAR = 480.0           # forward draw distance (fog swallows the cutoff)
 VIEW_AHEAD = 200.0      # view-circle centre this far ahead of the car
 VIEW_R = 540.0          # view-circle radius for bbox culling
 SERVICE_R = 260.0       # service alleys drawn only within this range
-CELL = 1000.0           # spatial-index cell size (m): per-frame culling only
-                        # walks roads in cells near the view, so cost tracks
-                        # local density, not total map size (25x25 km)
+BLOCK = 16              # points per culling block of a long road chain
+NEAR_SLACK = 60.0       # the view query is reused until the view moved this far
+CELL = 1000.0           # road spatial-index cell (m) — tools/bake_map.py
+GROUND_CELL = 500.0     # ground-layer cell (m) — tools/bake_map.py
 
-POSE_SMOOTH = 0.30      # per-frame exponential approach factor
-
-# per-class (colour, half-width at the car in px), class 0 = major .. 3 =
-# service. Roads render as triangle-strip ribbons whose width follows the
-# perspective scale continuously per vertex — no depth bands, no stepping.
-# NFS-style: a bright core over a wide soft glow (below). Minor-road hues stay
-# close together (hierarchy comes from width) so a street that changes OSM
-# class mid-block doesn't visibly change colour.
+# per render class (colour, half-width at the car in px): 0 highway, 1 main
+# street, 2 street, 3 service/track, 4 unpaved street. Roads render as
+# triangle-strip ribbons whose width follows the perspective scale
+# continuously per vertex — no depth bands, no stepping. NFS-style: a bright
+# core over a wide soft glow (below). Minor-road hues stay close together
+# (hierarchy comes from width) so a street that changes class mid-block
+# doesn't visibly change colour; an unpaved one is the exception on purpose —
+# sand-coloured, no glow: on this map "is it dirt" is worth knowing.
 ROAD_STYLE = [
     ((0.62, 0.82, 1.0, 1.0), 7.0),
     ((0.80, 0.87, 0.96, 0.72), 5.0),
     ((0.88, 0.91, 0.96, 0.50), 4.0),
     ((1.0, 1.0, 1.0, 0.20), 2.2),
+    ((0.93, 0.80, 0.60, 0.42), 3.6),
 ]
 # under-glow per class (colour incl. alpha, half-width multiplier); service
-# roads get none. Drawn twice per road (wide faint + narrow stronger layer,
-# see GLOW_LAYERS) so the halo falls off softly instead of reading as a
-# hard outline.
+# and unpaved roads get none. Drawn twice per road (wide faint + narrow
+# stronger layer, see GLOW_LAYERS) so the halo falls off softly instead of
+# reading as a hard outline.
 GLOW_STYLE = [
     ((0.353, 0.651, 0.918, 0.26), 2.0),
     ((0.353, 0.651, 0.918, 0.15), 1.9),
     ((0.55, 0.70, 0.90, 0.09), 1.8),
     (None, 0),
+    (None, 0),
 ]
 GLOW_LAYERS = ((1.7, 0.40), (1.0, 1.0))   # (extra width x, alpha x), wide first
+ROAD_PAINT_ORDER = (3, 4, 2, 1, 0)        # minor first, highways on top
+GLOW_CLASSES = (2, 1, 0)
 MITER_MAX = 3.0         # cap the miter extension at sharp street corners
 
+# ground layers under the roads (tools/bake_map.py LAYERS), opaque RGB: the
+# night-city palette — everything a shade of the dash's blue, dark enough
+# that the road glow still reads on top
+GROUND_STYLE = {
+    "forest": (0.012, 0.060, 0.058),
+    "green": (0.020, 0.090, 0.075),
+    "water": (0.030, 0.130, 0.270),
+    "building": (0.070, 0.115, 0.185),
+}
+# building outlines: one-pixel lines over the footprints (premultiplied-alpha
+# colour comes from QColor) — the wireframe edge that makes a block of
+# footprints read as a city at night
+OUTLINE_STYLE = (0.353, 0.651, 0.918, 0.42)
+GROUND_R = 1150.0       # ground cells are loaded this far around the view
 
-class SmoothedPose:
-    """Displayed pose, exponentially approaching the raw GPS pose."""
 
-    def __init__(self):
-        self.e = self.n = 0.0   # metres east/north of the map origin
-        self.hdg = 0.0          # degrees clockwise from true north
-        self._have = False
+def ground_matrix(e, n, hdg_deg, zoom, ox=0.0, oy=0.0):
+    """Row-major 4x4 taking world metres (relative to ``ox, oy``) to item
+    pixels (QML y-down) for the pose — the homography above as one matrix.
+    Points behind the camera get w <= 0 and are clipped by the GPU."""
+    h = math.radians(hdg_deg)
+    sin_h, cos_h = math.sin(h), math.cos(h)
+    # x = z*((E-e)cos - (N-n)sin),  d = z*((E-e)sin + (N-n)cos)
+    xa, xb = zoom * cos_h, -zoom * sin_h
+    da, db = zoom * sin_h, zoom * cos_h
+    xc = xa * (ox - e) + xb * (oy - n)
+    dc = da * (ox - e) + db * (oy - n)
+    base = WINDOW_HEIGHT - CAR_Y
+    ky = (base - RISE) / DEPTH          # Y*w = base*w - RISE*d/DEPTH
+    kx = CX / DEPTH
+    return (PPM * xa + kx * da, PPM * xb + kx * db, 0.0, PPM * xc + kx * dc + CX,
+            ky * da, ky * db, 0.0, ky * dc + base,
+            0.0, 0.0, 1.0, 0.0,
+            da / DEPTH, db / DEPTH, 0.0, dc / DEPTH + 1.0)
 
-    def update(self, te, tn, heading_deg):
-        if not self._have:                 # snap on the first fix
-            self.e, self.n, self.hdg = te, tn, heading_deg
-            self._have = True
-            return
-        k = POSE_SMOOTH
-        self.e += (te - self.e) * k
-        self.n += (tn - self.n) * k
-        diff = (heading_deg - self.hdg + 180) % 360 - 180
-        self.hdg = (self.hdg + diff * k) % 360
+
+def project(x, d):
+    """Car-frame metres (already zoomed) -> item pixels (QML y-down)."""
+    s = DEPTH / (d + DEPTH)
+    return CX + x * PPM * s, WINDOW_HEIGHT - (CAR_Y + RISE * d / (d + DEPTH))
+
+
+def _read_pack(path, magic):
+    """-> (header dict, {section: bytes-offset, length}, data start, file)."""
+    f = open(path, "rb")
+    if f.read(8) != magic:
+        f.close()
+        raise ValueError(f"{os.path.basename(path)}: not a {magic!r} file")
+    (n,) = struct.unpack("<I", f.read(4))
+    header = json.loads(f.read(n).decode("utf-8"))
+    return header, 12 + n, f
 
 
 class RoadMap:
-    """Baked road network: load, spatial-index, cull and clip per frame."""
+    """Baked road network (map_roads.bin): cull and clip per frame, and the
+    lookups the navigator needs. Loading is a handful of bulk reads — the
+    per-road point lists are built the first time a road comes into view."""
 
-    def __init__(self, path=MAP_DATA):
-        with open(path) as f:
-            data = json.load(f)
-        self.origin = data["origin"]
-        lat0 = self.origin[0]
-        self._m_per_deg = (111132.95, 111319.49 * math.cos(math.radians(lat0)))
-        # (class, points, bbox) sorted minor-first so majors draw on top
-        self._roads = sorted(
-            ((r["c"], r["p"], _bbox(r["p"])) for r in data["roads"]),
-            key=lambda r: -r[0])
-        # spatial index: cell -> road indices whose bbox overlaps the cell
+    def __init__(self, path=MAP_ROADS):
+        self.names = []
+        self.places = []
+        self.route = []
+        self.origin = (0.0, 0.0)
+        self.count = 0
         self._cells = {}
-        for i, (_cls, _pts, bb) in enumerate(self._roads):
-            for cx in range(int(bb[0] // CELL), int(bb[2] // CELL) + 1):
-                for cy in range(int(bb[1] // CELL), int(bb[3] // CELL) + 1):
-                    self._cells.setdefault((cx, cy), []).append(i)
+        self._pts_cache = {}
+        self._nodes = {}            # vertex -> road indices, built per cell
+        self._node_cells = set()
+        self._view = None
+        self._block_cache = {}
+        try:
+            header, base, f = _read_pack(path, b"FTROAD01")
+        except (OSError, ValueError) as e:
+            print(f"[map] no road data ({e}): the map is empty", flush=True)
+            self._m_per_deg = (111132.95, 111319.49)
+            return
+        with f:
+            def sect(name, code):
+                off, length = header["sections"][name]
+                f.seek(base + off)
+                a = array.array(code)
+                a.frombytes(f.read(length))
+                return a
+            meta = sect("meta", "B").tobytes()
+            self._bbox = sect("bbox", "f")
+            self._pts = sect("pts", "f")
+            keys = sect("cellkeys", "h")
+            offs = sect("celloff", "I")
+            self._cellidx = sect("cellidx", "I")
+        self.origin = tuple(header["origin"])
+        self.names = header["names"]
+        self.places = header.get("places", [])
+        self.route = header.get("route", [])
+        self.count = header["n_roads"]
+        cols = list(zip(*struct.iter_unpack("<BBHIii", meta)))
+        (self.cls, self._flags, self._npts,
+         self._ptoff, self.name_ix, self.ref_ix) = cols
+        # render class: unpaved streets get their own style
+        self.rcls = [4 if (fl & 1) and c in (1, 2) else c
+                     for c, fl in zip(self.cls, self._flags)]
+        for k in range(len(offs) - 1):
+            self._cells[(keys[2 * k], keys[2 * k + 1])] = (offs[k], offs[k + 1])
+        self._m_per_deg = (111132.95,
+                           111319.49 * math.cos(math.radians(self.origin[0])))
 
     def to_en(self, lat, lon):
         """WGS84 -> local metres east/north of the map origin."""
         m_lat, m_lon = self._m_per_deg
         return (lon - self.origin[1]) * m_lon, (lat - self.origin[0]) * m_lat
 
-    def visible_chunks(self, e, n, hdg_deg):
-        """Clipped car-frame polylines per road class for this pose.
+    def pts(self, i):
+        """Road ``i`` as a list of (e, n) points."""
+        p = self._pts_cache.get(i)
+        if p is None:
+            o, k = 2 * self._ptoff[i], 2 * self._npts[i]
+            flat = self._pts[o:o + k]
+            p = self._pts_cache[i] = list(zip(flat[0::2], flat[1::2]))
+        return p
 
-        Returns four lists (class 0..3) of chunks — each a list of
-        ``(lateral, depth)`` points — culled by the spatial index and the view
-        circle, rotated heading-up, and clipped to [D_NEAR, D_FAR].
+    def _blocks(self, i):
+        """Bounding boxes of road ``i``'s points taken BLOCK segments at a
+        time (block k covers points k*BLOCK .. (k+1)*BLOCK)."""
+        b = self._block_cache.get(i)
+        if b is None:
+            pts = self.pts(i)
+            b = self._block_cache[i] = [
+                _bbox(pts[k:k + BLOCK + 1])
+                for k in range(0, len(pts) - 1, BLOCK)]
+        return b
+
+    def bbox(self, i):
+        return self._bbox[4 * i:4 * i + 4]
+
+    def label(self, i):
+        """What to call road ``i``: its name, else its route number."""
+        k = self.name_ix[i]
+        if k < 0:
+            k = self.ref_ix[i]
+        return self.names[k] if k >= 0 else ""
+
+    def ref(self, i):
+        k = self.ref_ix[i]
+        return self.names[k] if k >= 0 else ""
+
+    def near_view(self, e, n, r):
+        """``near()`` for the per-frame view query: the answer for a circle
+        ``NEAR_SLACK`` wider is kept until the centre has moved that far or
+        the radius changed, so most frames do no index work at all."""
+        c = self._view
+        if c is None or abs(r - c[2]) > 1.0 \
+                or (e - c[0]) ** 2 + (n - c[1]) ** 2 > NEAR_SLACK * NEAR_SLACK:
+            c = self._view = (e, n, r, self.near(e, n, r + NEAR_SLACK))
+        return c[3]
+
+    def near(self, e, n, r):
+        """Indices of roads whose bbox is within ``r`` of the point, in
+        index (= paint) order."""
+        seen = set()
+        for cx in range(int((e - r) // CELL), int((e + r) // CELL) + 1):
+            for cy in range(int((n - r) // CELL), int((n + r) // CELL) + 1):
+                span = self._cells.get((cx, cy))
+                if span:
+                    seen.update(self._cellidx[span[0]:span[1]])
+        r2 = r * r
+        bb = self._bbox
+        return sorted(i for i in seen
+                      if _bbox_dist2(bb[4 * i:4 * i + 4], e, n) <= r2)
+
+    def roads_at(self, pt):
+        """Indices of the roads that have a vertex exactly at ``pt`` (roads
+        share their junction vertices)."""
+        cell = (int(pt[0] // CELL), int(pt[1] // CELL))
+        if cell not in self._node_cells:
+            self._node_cells.add(cell)
+            span = self._cells.get(cell)
+            if span:
+                nodes = self._nodes
+                for i in self._cellidx[span[0]:span[1]]:
+                    for p in self.pts(i):
+                        lst = nodes.get(p)
+                        if lst is None:
+                            nodes[p] = [i]
+                        elif i not in lst:
+                            lst.append(i)
+        return self._nodes.get(pt, ())
+
+    def visible(self, e, n, hdg_deg, zoom=1.0):
+        """Clipped car-frame polylines for this pose.
+
+        Returns ``(by_class, vis)``: ``by_class`` is one list per render
+        class of chunks — each a list of ``(lateral, depth)`` points, in
+        zoomed metres — culled by the spatial index and the view circle,
+        rotated heading-up and clipped to [D_NEAR, D_FAR]; ``vis`` is
+        ``[(road index, chunks)]`` for the label placement.
         """
         h = math.radians(hdg_deg)
         sin_h, cos_h = math.sin(h), math.cos(h)
-        ce = e + VIEW_AHEAD * sin_h        # view-circle centre, ahead of the car
-        cn = n + VIEW_AHEAD * cos_h
-
-        # candidate roads from the spatial index (view circle fully covers the
-        # service-range circle around the car, so one lookup serves both)
-        seen = set()
-        cand = []
-        for cx in range(int((ce - VIEW_R) // CELL), int((ce + VIEW_R) // CELL) + 1):
-            for cy in range(int((cn - VIEW_R) // CELL), int((cn + VIEW_R) // CELL) + 1):
-                for i in self._cells.get((cx, cy), ()):
-                    if i not in seen:
-                        seen.add(i)
-                        cand.append(i)
-        cand.sort()   # index order = minor-first draw order within each class
-
-        by_class = ([], [], [], [])
-        for i in cand:
-            cls, pts, bb = self._roads[i]
+        zs, zc = zoom * sin_h, zoom * cos_h
+        ce = e + VIEW_AHEAD / zoom * sin_h  # view-circle centre, ahead
+        cn = n + VIEW_AHEAD / zoom * cos_h
+        view_r = VIEW_R / zoom
+        bb = self._bbox
+        rcls = self.rcls if self.count else ()
+        by_class = ([], [], [], [], [])
+        vis = []
+        # the view circle fully covers the service-range circle around the
+        # car, so one lookup serves both
+        view_r2 = view_r * view_r
+        for i in self.near_view(ce, cn, view_r):
+            cls = rcls[i]
+            b = bb[4 * i:4 * i + 4]
             if cls == 3:
-                if _bbox_dist2(bb, e, n) > SERVICE_R * SERVICE_R:
+                if _bbox_dist2(b, e, n) > SERVICE_R * SERVICE_R:
                     continue
-            elif _bbox_dist2(bb, ce, cn) > VIEW_R * VIEW_R:
+            elif _bbox_dist2(b, ce, cn) > view_r2:
                 continue
-            local = [((p[0] - e) * cos_h - (p[1] - n) * sin_h,
-                      (p[0] - e) * sin_h + (p[1] - n) * cos_h) for p in pts]
+            pts = self.pts(i)
+            if len(pts) > 2 * BLOCK:
+                # a long chain (a highway runs for kilometres): only the
+                # stretch whose blocks of points come near the view
+                first = last = -1
+                for k, blk in enumerate(self._blocks(i)):
+                    if _bbox_dist2(blk, ce, cn) <= view_r2:
+                        if first < 0:
+                            first = k
+                        last = k
+                if first < 0:
+                    continue
+                pts = pts[first * BLOCK:(last + 1) * BLOCK + 1]
+            local = [((p[0] - e) * zc - (p[1] - n) * zs,
+                      (p[0] - e) * zs + (p[1] - n) * zc) for p in pts]
             chunks = clip_depth(local, D_NEAR, D_FAR)
             if chunks:
                 by_class[cls].extend(chunks)
-        return by_class
+                vis.append((i, chunks))
+        return by_class, vis
 
 
-# street-name lookup (map HUD): "on" a road within NAME_ON_M, then held until
-# the nearest trace of that name exceeds NAME_OFF_M; label switches only after
-# NAME_DEBOUNCE consecutive samples agree, so junction crossings and GPS
-# scatter don't flicker it.
-NAME_ON_M = 30.0
-NAME_OFF_M = 45.0
-NAME_CELL = 500.0
-NAME_DEBOUNCE = 2
+class GroundData:
+    """Baked ground layers (map_ground.bin): triangles per 500 m cell and
+    layer, read from the file when a cell comes near the view."""
 
-
-class StreetNamer:
-    """Current-street lookup over the baked name layer (map_names.json).
-
-    Separate data from RoadMap: the render bake strips names, and name lookup
-    tolerates a much coarser simplification. Feed ``sample()`` at a few Hz;
-    it returns the road name to display ('' = off the mapped grid). Cells are
-    inflated by NAME_OFF_M when indexing, so any road within reach of a
-    position is guaranteed listed in that position's single cell.
-    """
-
-    def __init__(self, path=MAP_NAMES):
+    def __init__(self, path=MAP_GROUND):
+        self.layers = []
+        self._table = {}            # (cx, cy) -> [(layer, voff, vn, ioff, in)]
+        self._f = None
         try:
-            with open(path) as f:
-                data = json.load(f)
-        except OSError:
-            data = {"origin": (0.0, 0.0), "roads": []}
-        self.origin = data["origin"]
-        self._m_per_deg = (111132.95,
-                           111319.49 * math.cos(math.radians(self.origin[0])))
-        self._roads = [(r["n"], r["p"]) for r in data["roads"]
-                       if len(r["p"]) >= 2]
-        self._cells = {}
-        for i, (_name, pts) in enumerate(self._roads):
-            bb = _bbox(pts)
-            for cx in range(int((bb[0] - NAME_OFF_M) // NAME_CELL),
-                            int((bb[2] + NAME_OFF_M) // NAME_CELL) + 1):
-                for cy in range(int((bb[1] - NAME_OFF_M) // NAME_CELL),
-                                int((bb[3] + NAME_OFF_M) // NAME_CELL) + 1):
-                    self._cells.setdefault((cx, cy), []).append(i)
-        self.name = ""
-        self._cand = ""
-        self._cand_n = 0
+            header, base, f = _read_pack(path, b"FTGRND01")
+        except (OSError, ValueError) as e:
+            print(f"[map] no ground data ({e}): roads only", flush=True)
+            return
+        self.layers = header["layers"]
+        sec = header["sections"]
+        f.seek(base + sec["table"][0])
+        table = f.read(sec["table"][1])
+        for cx, cy, layer, voff, vn, ioff, icount, loff, lcount in \
+                struct.iter_unpack("<hhBxxxIIIIII", table):
+            self._table.setdefault((cx, cy), []).append(
+                (layer, voff, vn, ioff, icount, loff, lcount))
+        self._vbase = base + sec["verts"][0]
+        self._ibase = base + sec["idx"][0]
+        self._lbase = base + sec["lines"][0]
+        self._f = f
 
-    def sample(self, lat, lon):
-        """Feed one GPS position; returns the road name to display."""
-        if not self._roads or (lat == 0.0 and lon == 0.0):
-            return self.name
-        m_lat, m_lon = self._m_per_deg
-        e = (lon - self.origin[1]) * m_lon
-        n = (lat - self.origin[0]) * m_lat
+    def cells_near(self, e, n, r):
+        """Cells with data whose square is within ``r`` of the point."""
+        out = []
+        r2 = r * r
+        c = GROUND_CELL
+        for cx in range(int((e - r) // c), int((e + r) // c) + 1):
+            for cy in range(int((n - r) // c), int((n + r) // c) + 1):
+                if (cx, cy) in self._table and _bbox_dist2(
+                        (cx * c, cy * c, cx * c + c, cy * c + c), e, n) <= r2:
+                    out.append((cx, cy))
+        return out
 
-        best, best_d2 = "", NAME_OFF_M * NAME_OFF_M
-        cur_d2 = float("inf")
-        for i in self._cells.get((e // NAME_CELL, n // NAME_CELL), ()):
-            name, pts = self._roads[i]
-            d2 = min(_seg_dist2(e, n, a, b) for a, b in zip(pts, pts[1:]))
-            if d2 < best_d2:
-                best, best_d2 = name, d2
-            if name == self.name and d2 < cur_d2:
-                cur_d2 = d2
+    def read(self, cell):
+        """-> [(layer name, vertex bytes (float32 x,y relative to the cell's
+        corner), triangle index bytes (uint16), outline index bytes (uint16
+        pairs; b"" for layers without one))]."""
+        out = []
+        f = self._f
+        for layer, voff, vn, ioff, icount, loff, lcount in \
+                self._table.get(cell, ()):
+            f.seek(self._vbase + 8 * voff)
+            vb = f.read(8 * vn)
+            f.seek(self._ibase + 2 * ioff)
+            ib = f.read(2 * icount)
+            lb = b""
+            if lcount:
+                f.seek(self._lbase + 2 * loff)
+                lb = f.read(2 * lcount)
+            out.append((self.layers[layer], vb, ib, lb))
+        return out
 
-        if best and best_d2 <= NAME_ON_M * NAME_ON_M:
-            cand = best                     # clearly on a named road
-        elif self.name and cur_d2 <= NAME_OFF_M * NAME_OFF_M:
-            cand = self.name                # drifting, but still near: hold
+
+# --- Navigator: GPS fixes -> the pose on screen -------------------------------
+#
+# A GPS fix is a point every 0.1-1 s, with noise. What the map shows is:
+#   * dead-reckoned between fixes (speed and course of the last fix, along
+#     the matched road when there is one), so it moves every frame;
+#   * softly pulled onto the road it is driving along (see SNAP_*): fully
+#     when the fix is on the road, less the further off it is, and not at
+#     all beyond SNAP_OFF_M — leaving the road (a field, a yard, a car park)
+#     peels the marker off smoothly instead of holding it on the asphalt;
+#   * smoothed in time (not per frame), so a correction is a glide whatever
+#     the frame rate;
+#   * heading held while (almost) stopped — a GPS course at standstill is
+#     noise, and the map must not spin at a traffic light.
+
+MOVING_KMH = 4.0        # below this the GPS course is not trusted
+DR_MAX_S = 1.5          # dead-reckon at most this long past the last fix
+FIX_LOST_S = 3.0        # no fix for this long: the pose is "stale"
+TAU_FIX_S = 0.45        # how fast the estimate follows the fixes (moving;
+                        # never faster than 1.2 fix intervals)
+TAU_FIX_STOPPED_S = 4.0  # ... and standing still
+TAU_POS_S = 0.14        # display smoothing time constants
+TAU_HDG_S = 0.30
+TAU_ZOOM_S = 2.0
+TAU_SNAP_S = 0.45       # how fast the pull engages / lets go
+TELEPORT_M = 200.0      # a jump this big is not smoothed (first fix, tunnel)
+
+SNAP_FULL_M = 7.0       # within this of the road: fully on it
+SNAP_OFF_M = 20.0       # beyond this: no pull at all (linear in between)
+SNAP_ACC_GAIN = 0.4     # both grow by this x the fix's uncertainty (m) ...
+SNAP_ACC_MAX_M = 8.0    # ... up to this much
+SNAP_MAX_ANGLE = 50.0   # moving across the road by more than this: not on it
+SNAP_ANGLE_COST = 0.22  # metres of distance one degree of misalignment costs
+SNAP_KEEP_BONUS_M = 5.0  # the road already matched wins near-ties
+SNAP_MINOR_COST_M = 3.0  # a service alley must be this much closer to win
+
+ZOOM_NEAR, ZOOM_FAR = 1.0, 0.58     # map scale in town / on the highway
+ZOOM_KMH_LO, ZOOM_KMH_HI = 45.0, 110.0
+
+CROSS_AHEAD_M = 600.0   # how far ahead the next cross street is looked for
+NAME_HOLD_S = 0.4       # a new street name must persist this long
+
+
+class Pose:
+    __slots__ = ("e", "n", "hdg", "zoom", "have")
+
+    def __init__(self):
+        self.e = self.n = self.hdg = 0.0
+        self.zoom = 1.0
+        self.have = False
+
+
+class Navigator:
+    """Motion model + map matching. Feed ``fix()`` when a GPS fix arrives
+    and call ``advance(t)`` every frame; read ``pose``, ``street``,
+    ``cross`` (name, metres) and ``snap`` (0..1). All times are seconds on
+    one monotonic clock."""
+
+    def __init__(self, roads):
+        self.roads = roads
+        self.pose = Pose()
+        self.street = ""        # the road being driven ("" = off the roads)
+        self.cross = ("", 0.0)  # next cross street ahead: (name, metres)
+        self.snap = 0.0         # displayed pull strength, 0..1
+        self.acc_m = 0.0
+        self.speed_kmh = 0.0
+        self._fix_t = None
+        self._est = [0.0, 0.0]  # position estimate (free of the road) ...
+        self._est_t = 0.0       # ... at this time
+        self._course = 0.0      # last trusted course
+        self._v = 0.0           # m/s
+        self._road = -1         # matched road index
+        self._seg = 0           # segment of it the estimate was last on
+        self._along = 0.0       # metres into that segment
+        self._dir = 1           # +1 = towards higher point indices
+        self._pull = 0.0        # pull strength the last fix asks for
+        self._last_t = None
+        self._name_cand = ""
+        self._name_t = 0.0
+        self._cross_t = -1e9
+
+    # -- input --
+
+    def fix(self, t, lat, lon, speed_kmh, course_deg, acc_m=0.0):
+        e, n = self.roads.to_en(lat, lon)
+        moving = speed_kmh >= MOVING_KMH
+        est = self._est
+        if (self._fix_t is None or t - self._fix_t > FIX_LOST_S
+                or math.hypot(e - est[0], n - est[1]) > TELEPORT_M):
+            est[0], est[1] = e, n           # nothing to blend with
         else:
-            cand = ""
-        if cand == self.name:
-            self._cand_n = 0
-        else:
-            self._cand_n = self._cand_n + 1 if cand == self._cand else 1
-            self._cand = cand
-            if self._cand_n >= NAME_DEBOUNCE:
-                self.name = cand
-                self._cand_n = 0
-        return self.name
+            # carry the estimate to now on the old speed and course, then
+            # move it part of the way to the fix: the fix's own scatter
+            # (about a metre, ten times a second) is averaged out, while
+            # speed and course — which a receiver measures far better than
+            # position — keep it from lagging. Standing still the gain
+            # drops further, so a parked car does not wander.
+            self._carry(t)
+            gap = t - self._fix_t
+            tau = (max(TAU_FIX_S, 1.2 * gap) if moving
+                   else TAU_FIX_STOPPED_S)
+            k = 1.0 - math.exp(-gap / tau)
+            est[0] += (e - est[0]) * k
+            est[1] += (n - est[1]) * k
+        self._est_t = t
+        if moving and course_deg is not None:
+            self._course = course_deg % 360.0
+        self._fix_t = t
+        self._v = speed_kmh / 3.6 if moving else 0.0
+        self.speed_kmh = speed_kmh
+        self.acc_m = acc_m
+        self._match(e, n, moving, acc_m)
+        name = self.roads.label(self._road) if self._pull > 0.0 else ""
+        if name != self._name_cand:
+            self._name_cand, self._name_t = name, t
+        if name == self.street or t - self._name_t >= NAME_HOLD_S:
+            self.street = name
+        if t - self._cross_t >= 0.3:
+            self._cross_t = t
+            self.cross = self._next_cross() if moving else ("", 0.0)
+
+    def _carry(self, t):
+        """Dead-reckon the estimate to ``t`` (at most DR_MAX_S past the
+        last fix: after that the car is assumed to have stopped being
+        where the last speed says)."""
+        t = min(t, self._fix_t + DR_MAX_S)
+        dt = t - self._est_t
+        if dt > 0.0:
+            if self._v > 0.0:
+                crs = math.radians(self._course)
+                self._est[0] += math.sin(crs) * self._v * dt
+                self._est[1] += math.cos(crs) * self._v * dt
+            self._est_t = t
+
+    def _match(self, e, n, moving, acc_m):
+        roads = self.roads
+        extra = min(SNAP_ACC_MAX_M, SNAP_ACC_GAIN * max(0.0, acc_m))
+        full, off = SNAP_FULL_M + extra, SNAP_OFF_M + extra
+        crs = math.radians(self._course)
+        cx, cy = math.sin(crs), math.cos(crs)
+        best = None
+        for i in roads.near(e, n, off):
+            pts = roads.pts(i)
+            bias = SNAP_MINOR_COST_M if roads.cls[i] == 3 else 0.0
+            if i == self._road:
+                bias -= SNAP_KEEP_BONUS_M
+            for k in range(len(pts) - 1):
+                ax, ay = pts[k]
+                dx, dy = pts[k + 1][0] - ax, pts[k + 1][1] - ay
+                seg2 = dx * dx + dy * dy
+                if seg2 == 0.0:
+                    continue
+                u = ((e - ax) * dx + (n - ay) * dy) / seg2
+                u = 0.0 if u < 0.0 else 1.0 if u > 1.0 else u
+                px, py = ax + u * dx - e, ay + u * dy - n
+                d2 = px * px + py * py
+                if d2 > off * off:
+                    continue
+                d = math.sqrt(d2)
+                seg = math.sqrt(seg2)
+                dot = (dx * cx + dy * cy) / seg
+                cost = d + bias
+                if moving:
+                    ang = math.degrees(math.acos(min(1.0, abs(dot))))
+                    if ang > SNAP_MAX_ANGLE:
+                        continue
+                    cost += ang * SNAP_ANGLE_COST
+                if best is None or cost < best[0]:
+                    best = (cost, i, k, u * seg, d,
+                            1 if dot >= 0.0 else -1)
+        if best is None:
+            self._pull = 0.0
+            self._road = -1
+            return
+        _cost, i, k, along, d, direction = best
+        if moving or i != self._road:
+            self._dir = direction
+        self._road, self._seg, self._along = i, k, along
+        self._pull = 1.0 if d <= full else max(0.0, (off - d) / (off - full))
+
+    # -- output --
+
+    def advance(self, t):
+        """Move the displayed pose to time ``t``; returns it."""
+        pose = self.pose
+        if self._fix_t is None:
+            return pose
+        dt = 0.0 if self._last_t is None else max(0.0, min(0.25, t - self._last_t))
+        self._last_t = t
+        self._carry(t)
+        fe, fn = self._est
+        fh = self._course
+        if self._v > 0.0 and t - self._fix_t < DR_MAX_S:
+            # the display smoothing trails a moving target by v*tau: aim
+            # that far ahead
+            crs = math.radians(fh)
+            fe += math.sin(crs) * self._v * TAU_POS_S
+            fn += math.cos(crs) * self._v * TAU_POS_S
+        k_snap = 1.0 - math.exp(-dt / TAU_SNAP_S) if pose.have else 1.0
+        self.snap += (self._pull - self.snap) * k_snap
+        if self._road < 0:
+            self.snap = 0.0
+        w = self.snap
+        if w > 0.001:
+            re, rn, rh = self._on_road(fe, fn)
+            fe += (re - fe) * w
+            fn += (rn - fn) * w
+            if self._v > 0.0:
+                fh = (fh + ((rh - fh + 180.0) % 360.0 - 180.0) * w) % 360.0
+        want_zoom = ZOOM_NEAR + (ZOOM_FAR - ZOOM_NEAR) * max(0.0, min(1.0, (
+            self.speed_kmh - ZOOM_KMH_LO) / (ZOOM_KMH_HI - ZOOM_KMH_LO)))
+        if not pose.have or math.hypot(fe - pose.e, fn - pose.n) > TELEPORT_M:
+            pose.e, pose.n, pose.hdg, pose.zoom = fe, fn, fh, want_zoom
+            pose.have = True
+            return pose
+        k = 1.0 - math.exp(-dt / TAU_POS_S)
+        pose.e += (fe - pose.e) * k
+        pose.n += (fn - pose.n) * k
+        if self._v > 0.0:
+            k = 1.0 - math.exp(-dt / TAU_HDG_S)
+            pose.hdg = (pose.hdg + ((fh - pose.hdg + 180.0) % 360.0 - 180.0)
+                        * k) % 360.0
+        pose.zoom += (want_zoom - pose.zoom) * (1.0 - math.exp(-dt / TAU_ZOOM_S))
+        return pose
+
+    def _on_road(self, e, n):
+        """The point of the matched road nearest ``(e, n)``, looked for
+        around the segment it was last on (the estimate moves a few metres
+        between calls) -> (e, n, bearing in the driving direction)."""
+        pts = self.roads.pts(self._road)
+        best = None
+        last = len(pts) - 2
+        for k in range(max(0, self._seg - 2), min(last, self._seg + 2) + 1):
+            ax, ay = pts[k]
+            dx, dy = pts[k + 1][0] - ax, pts[k + 1][1] - ay
+            seg2 = dx * dx + dy * dy
+            if seg2 == 0.0:
+                continue
+            u = ((e - ax) * dx + (n - ay) * dy) / seg2
+            u = 0.0 if u < 0.0 else 1.0 if u > 1.0 else u
+            px, py = ax + u * dx, ay + u * dy
+            d2 = (px - e) ** 2 + (py - n) ** 2
+            if best is None or d2 < best[0]:
+                best = (d2, k, u, px, py, dx, dy, math.sqrt(seg2))
+        if best is None:
+            return e, n, self._course
+        _d2, k, u, px, py, dx, dy, seg = best
+        self._seg, self._along = k, u * seg
+        hdg = math.degrees(math.atan2(dx * self._dir, dy * self._dir)) % 360.0
+        return px, py, hdg
+
+    def _next_cross(self):
+        """Name of and distance to the next differently-named road met when
+        driving on along the matched road (following it across the joints
+        where one stretch of the same street ends and the next begins)."""
+        roads = self.roads
+        if self._road < 0 or self._pull <= 0.0:
+            return ("", 0.0)
+        road, k, direction = self._road, self._seg, self._dir
+        mine = roads.label(road)
+        pts = roads.pts(road)
+        a, b = pts[k], pts[k + 1]
+        seg = math.hypot(b[0] - a[0], b[1] - a[1])
+        total = (seg - self._along) if direction > 0 else self._along
+        k = k + 1 if direction > 0 else k
+        hops = 0
+        visited = {road}
+        while total <= CROSS_AHEAD_M:
+            node = pts[k]
+            others = [j for j in roads.roads_at(node) if j != road]
+            if total > 8.0:         # a junction right under the car is behind
+                for j in others:
+                    name = roads.label(j)
+                    if name and name != mine and roads.cls[j] <= 2:
+                        return (name, total)
+            nk = k + direction
+            if 0 <= nk < len(pts):
+                total += math.hypot(pts[nk][0] - node[0], pts[nk][1] - node[1])
+                k = nk
+                continue
+            # end of this chain: carry on along the same street, if any
+            prev = pts[k - direction]
+            hx, hy = node[0] - prev[0], node[1] - prev[1]
+            best = None
+            for j in others:
+                if j in visited or roads.label(j) != mine:
+                    continue
+                q = roads.pts(j)
+                for end, step in ((0, 1), (len(q) - 1, -1)):
+                    if q[end] == node:
+                        ox, oy = q[end + step][0] - node[0], q[end + step][1] - node[1]
+                        dot = (hx * ox + hy * oy) / (
+                            (math.hypot(hx, hy) * math.hypot(ox, oy)) or 1.0)
+                        if best is None or dot > best[0]:
+                            best = (dot, j, end, step)
+            hops += 1
+            if best is None or best[0] < 0.3 or hops > 8:
+                break
+            _dot, road, k, direction = best
+            visited.add(road)
+            pts = roads.pts(road)
+        return ("", 0.0)
+
+
+# --- on-map labels ------------------------------------------------------------
+#
+# Street names (and place names, fuel stations) as upright tags pinned to a
+# point of the ground: the renderer asks for the set a few times a second
+# and moves the tags every frame. A tag keeps its anchor for as long as that
+# stays in the label area, so names do not hop about as the map turns.
+
+LABEL_MAX = 9
+LABEL_AREA = (150.0, 250.0, WINDOW_WIDTH - 150.0, 660.0)    # item px (y down)
+LABEL_KEEPOUT = (             # item-px rectangles the HUD owns
+    (0.0, 430.0, 470.0, 720.0),                             # speed
+    (CX - 95.0, 440.0, CX + 95.0, 600.0),                   # the car
+    (CX - 330.0, 630.0, CX + 330.0, 720.0),                 # street name
+)
+LABEL_CHAR_PX = 10.5    # rough width per character of a tag at scale 1
+LABEL_H_PX = 30.0
+PLACE_R = {"city": 2500.0, "town": 1500.0, "hood": 700.0, "fuel": 450.0}
+
+
+def label_scale(d):
+    """Tag size factor at depth ``d`` (zoomed metres): a little smaller
+    further away."""
+    return max(0.72, min(1.0, 1.0 - d / 700.0))
+
+
+def _label_rect(sx, sy, text, kind, scale):
+    w = (len(text) * LABEL_CHAR_PX + (56.0 if kind == "fuel" else 26.0)) * scale
+    h = LABEL_H_PX * scale
+    return (sx - w / 2, sy - h / 2, sx + w / 2, sy + h / 2)
+
+
+def _overlap(a, b, pad=6.0):
+    return (a[0] < b[2] + pad and b[0] < a[2] + pad
+            and a[1] < b[3] + pad and b[1] < a[3] + pad)
+
+
+def _to_screen(pe, pn, e, n, sin_h, cos_h, zoom):
+    x = ((pe - e) * cos_h - (pn - n) * sin_h) * zoom
+    d = ((pe - e) * sin_h + (pn - n) * cos_h) * zoom
+    if d <= D_NEAR or d >= D_FAR:
+        return None
+    sx, sy = project(x, d)
+    return sx, sy, d
+
+
+def place_labels(roads, vis, pose, prev, skip_name=""):
+    """Choose the labels for this pose.
+
+    ``vis`` is ``RoadMap.visible()``'s second result, ``prev`` the previous
+    result (anchors are kept while they stay usable). Returns
+    ``[{key, text, kind, e, n}]`` — ``kind`` is "road", "ref" (a route
+    number), "city"/"town"/"hood" or "fuel"; ``e, n`` is the anchor in
+    world metres."""
+    e, n, zoom = pose.e, pose.n, pose.zoom
+    h = math.radians(pose.hdg)
+    sin_h, cos_h = math.sin(h), math.cos(h)
+    x0, y0, x1, y1 = LABEL_AREA
+    cands = []          # (priority, key, text, kind, [(score, e, n)])
+
+    for p in roads.places:
+        r = PLACE_R.get(p["k"], 0.0) / zoom
+        pe, pn = p["p"]
+        if abs(pe - e) < r and abs(pn - n) < r and p["n"]:
+            pri = {"city": 0, "town": 1, "fuel": 2, "hood": 5}[p["k"]]
+            cands.append((pri, "p:" + p["k"] + p["n"], p["n"], p["k"],
+                          [(0.0, pe, pn)]))
+
+    by_name = {}
+    for i, chunks in vis:
+        cls = roads.cls[i]
+        if cls > 2:
+            continue
+        ref = roads.ref(i)
+        text = ref if (ref and cls == 0) else roads.label(i)
+        if not text or text == skip_name:
+            continue
+        slot = by_name.setdefault(text, [cls, "ref" if text == ref else "road", []])
+        slot[0] = min(slot[0], cls)
+        for chunk in chunks:
+            # the best spot on a road is where it comes nearest the line
+            # ahead of the car: the crossing itself for a cross street
+            for (xa, da), (xb, db) in zip(chunk, chunk[1:]):
+                for t in (0.5,) if abs(xb - xa) + abs(db - da) < 60 else (0.25, 0.5, 0.75):
+                    x, d = xa + (xb - xa) * t, da + (db - da) * t
+                    if d < 12.0 or d > 330.0:
+                        continue
+                    score = abs(x) + 0.35 * d
+                    # back to world metres (undo zoom and rotation)
+                    wx, wd = x / zoom, d / zoom
+                    slot[2].append((score, e + wx * cos_h + wd * sin_h,
+                                    n - wx * sin_h + wd * cos_h))
+    for text, (cls, kind, spots) in by_name.items():
+        if spots:
+            spots.sort()
+            cands.append((2 + cls, "r:" + text, text, kind, spots[:6]))
+
+    keep = {lab["key"]: lab for lab in prev}
+    # labels already up go first (stability), then by importance
+    cands.sort(key=lambda c: (c[1] not in keep, c[0], c[4][0][0]))
+    out, rects = [], list(LABEL_KEEPOUT)
+    for _pri, key, text, kind, spots in cands:
+        if len(out) >= LABEL_MAX:
+            break
+        old = keep.get(key)
+        tries = ([(0.0, old["e"], old["n"])] if old else []) + spots
+        for _score, pe, pn in tries:
+            s = _to_screen(pe, pn, e, n, sin_h, cos_h, zoom)
+            if s is None:
+                continue
+            sx, sy, d = s
+            if not (x0 <= sx <= x1 and y0 <= sy <= y1):
+                continue
+            rect = _label_rect(sx, sy, text, kind, label_scale(d))
+            if rect[0] < 8.0 or rect[2] > WINDOW_WIDTH - 8.0:
+                continue                # would hang over the screen edge
+            if any(_overlap(rect, r) for r in rects):
+                continue
+            rects.append(rect)
+            out.append({"key": key, "text": text, "kind": kind,
+                        "e": pe, "n": pn})
+            break
+    return out
 
 
 def _seg_dist2(px, py, a, b):
@@ -289,38 +858,40 @@ def clip_depth(local, d_near, d_far):
     return chunks
 
 
-def ribbon_points(chunk, hw0):
-    """Project a clipped car-frame chunk to screen points (design space, y up).
+def ribbon_frame(chunk):
+    """Project a clipped car-frame chunk and work out its ribbon's spine.
 
-    Each point carries its own half-width from the perspective scale at that
-    depth; sub-pixel steps are dropped. Returns ``[(sx, sy, hw), ...]``.
+    Returns ``[(x, y, nx, ny), ...]`` in item pixels (QML y-down): the
+    centre-line point and the mitred normal for a ribbon of half-width 1 px
+    at the car (the normal already carries the perspective taper), or
+    ``None`` when the chunk collapses to less than two points. A ribbon of
+    half-width ``hw`` is then ``(x ± nx*hw, y ± ny*hw)`` — worked out once
+    per chunk and reused by every glow/core pass.
     """
     pts = []
+    lx = ly = -1e9
     for x, d in chunk:
         s = DEPTH / (d + DEPTH)
-        sx, sy = CX + x * PPM * s, CAR_Y + RISE * d / (d + DEPTH)
-        if pts and abs(sx - pts[-1][0]) + abs(sy - pts[-1][1]) < 0.5:
+        sx = CX + x * PPM * s
+        sy = WINDOW_HEIGHT - CAR_Y - RISE * d / (d + DEPTH)
+        if abs(sx - lx) + abs(sy - ly) < 0.5:   # sub-pixel step: drop
             continue
-        pts.append((sx, sy, hw0 * s))
-    return pts
-
-
-def ribbon_quads(pts):
-    """Extrude projected ribbon points along mitred screen-space normals.
-
-    Yields one ``((xl, yl), (xr, yr))`` vertex pair per point (y up); consumed
-    in order they form a tapered triangle strip.
-    """
+        pts.append((sx, sy, s))
+        lx, ly = sx, sy
     m = len(pts)
-    for i, (x, y, hw) in enumerate(pts):
+    if m < 2:
+        return None
+    out = []
+    for i in range(m):
+        x, y, s = pts[i]
         if i == 0:
             tx, ty = pts[1][0] - x, pts[1][1] - y
             tl = math.hypot(tx, ty) or 1.0
-            tx, ty, k = tx / tl, ty / tl, 1.0
+            tx, ty, k = tx / tl, ty / tl, s
         elif i == m - 1:
             tx, ty = x - pts[i - 1][0], y - pts[i - 1][1]
             tl = math.hypot(tx, ty) or 1.0
-            tx, ty, k = tx / tl, ty / tl, 1.0
+            tx, ty, k = tx / tl, ty / tl, s
         else:
             ax, ay = x - pts[i - 1][0], y - pts[i - 1][1]
             bx, by = pts[i + 1][0] - x, pts[i + 1][1] - y
@@ -329,12 +900,24 @@ def ribbon_quads(pts):
             tx, ty = ax / al + bx / bl, ay / al + by / bl
             tl = math.hypot(tx, ty)
             if tl < 1e-6:                 # 180° reversal: fall back
-                tx, ty, k = ax / al, ay / al, 1.0
+                tx, ty, k = ax / al, ay / al, s
             else:
                 # miter length 1/cos(half-angle) = 2/|t1+t2|, capped
-                tx, ty, k = tx / tl, ty / tl, min(MITER_MAX, 2.0 / tl)
-        nx, ny = -ty * hw * k, tx * hw * k
-        yield (x + nx, y + ny), (x - nx, y - ny)
+                tx, ty, k = tx / tl, ty / tl, s * min(MITER_MAX, 2.0 / tl)
+        out.append((x, y, -ty * k, tx * k))
+    return out
+
+
+def strip_extend(out, frame, hw):
+    """Append one ribbon (``ribbon_frame`` result) of half-width ``hw`` to a
+    flat ``[x0, y0, x1, y1, ...]`` triangle-strip vertex list, stitched to
+    the ribbon before it with two degenerate vertices."""
+    if out:
+        x, y, nx, ny = frame[0]
+        out += (out[-2], out[-1], x + nx * hw, y + ny * hw)
+    for x, y, nx, ny in frame:
+        dx, dy = nx * hw, ny * hw
+        out += (x + dx, y + dy, x - dx, y - dy)
 
 
 def _bbox(pts):

@@ -431,10 +431,8 @@
 /home/lucas/can-cluster/gesture.py	0	3165
 /home/lucas/can-cluster/gpio_helper.py	0	4802
 /home/lucas/can-cluster/gps_helper.py	0	7895
-/home/lucas/can-cluster/map_data.json	0	323134
 /home/lucas/can-cluster/map_geometry.py	0	13985
 /home/lucas/can-cluster/map_item.py	0	7400
-/home/lucas/can-cluster/map_names.json	0	106236
 /home/lucas/can-cluster/model.py	0	6624
 /home/lucas/can-cluster/qml/qmldir	0	30
 /home/lucas/can-cluster/ring_item.py	0	5631
